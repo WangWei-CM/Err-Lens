@@ -1,78 +1,213 @@
-﻿using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell;
 using System;
+using System.ComponentModel;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Media;
 using Task = System.Threading.Tasks.Task;
 
 namespace Err_Lens
 {
-    /// <summary>
-    /// This is the class that implements the package exposed by this assembly.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// The minimum requirement for a class to be considered a valid package for Visual Studio
-    /// is to implement the IVsPackage interface and register itself with the shell.
-    /// This package uses the helper classes defined inside the Managed Package Framework (MPF)
-    /// to do it: it derives from the Package class that provides the implementation of the
-    /// IVsPackage interface and uses the registration attributes defined in the framework to
-    /// register itself and its components with the shell. These attributes tell the pkgdef creation
-    /// utility what data to put into .pkgdef file.
-    /// </para>
-    /// <para>
-    /// To get loaded into VS, the package must be referred by &lt;Asset Type="Microsoft.VisualStudio.VsPackage" ...&gt; in .vsixmanifest file.
-    /// </para>
-    /// </remarks>
     [PackageRegistration(UseManagedResourcesOnly = true, AllowsBackgroundLoading = true)]
+    [ProvideOptionPage(typeof(ErrLensOptionsPage), "Err Lens", "Appearance", 0, 0, true)]
+    [ProvideAutoLoad(Microsoft.VisualStudio.VSConstants.UICONTEXT.NoSolution_string, PackageAutoLoadFlags.BackgroundLoad)]
     [Guid(Err_LensPackage.PackageGuidString)]
     public sealed class Err_LensPackage : AsyncPackage
     {
-        /// <summary>
-        /// Err_LensPackage GUID string.
-        /// </summary>
         public const string PackageGuidString = "df11fb1e-d8ed-4756-9d5d-5f454e386c88";
 
-        #region Package Members
+        internal static Err_LensPackage Instance { get; private set; }
 
-        /// <summary>
-        /// Initialization of the package; this method is called right after the package is sited, so this is the place
-        /// where you can put all the initialization code that rely on services provided by VisualStudio.
-        /// </summary>
-        /// <param name="cancellationToken">A cancellation token to monitor for initialization cancellation, which can occur when VS is shutting down.</param>
-        /// <param name="progress">A provider for progress updates.</param>
-        /// <returns>A task representing the async work of package initialization, or an already completed task if there is none. Do not return null from this method.</returns>
         protected override async Task InitializeAsync(CancellationToken cancellationToken, IProgress<ServiceProgressData> progress)
         {
-            // When initialized asynchronously, the current thread may be a background thread at this point.
-            // Do any initialization that requires the UI thread after switching to the UI thread.
-            await this.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
-            try
+            await JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+
+            Instance = this;
+            ErrLensRuntimeOptions.Apply((ErrLensOptionsPage)GetDialogPage(typeof(ErrLensOptionsPage)));
+        }
+    }
+
+    public sealed class ErrLensOptionsPage : DialogPage
+    {
+        [Category("Colors")]
+        [DisplayName("Error Highlight Color")]
+        [Description("Background highlight color for errors. Use #RRGGBB, #AARRGGBB, or A,R,G,B.")]
+        [DefaultValue("#FF0000")]
+        public string ErrorColor { get; set; } = "#FF0000";
+
+        [Category("Colors")]
+        [DisplayName("Warning Highlight Color")]
+        [Description("Background highlight color for warnings. Use #RRGGBB, #AARRGGBB, or A,R,G,B.")]
+        [DefaultValue("#FFFF00")]
+        public string WarningColor { get; set; } = "#FFFF00";
+
+        [Category("Colors")]
+        [DisplayName("Hint Highlight Color")]
+        [Description("Background highlight color for hints/suggestions. Use #RRGGBB, #AARRGGBB, or A,R,G,B.")]
+        [DefaultValue("#0000FF")]
+        public string HintColor { get; set; } = "#0000FF";
+
+        [Category("Visibility")]
+        [DisplayName("Show Warnings")]
+        [Description("Show warning highlights and messages.")]
+        [DefaultValue(true)]
+        public bool ShowWarnings { get; set; } = true;
+
+        [Category("Visibility")]
+        [DisplayName("Show Hints")]
+        [Description("Show hint/suggestion highlights and messages.")]
+        [DefaultValue(true)]
+        public bool ShowHints { get; set; } = true;
+
+        protected override void OnApply(PageApplyEventArgs e)
+        {
+            base.OnApply(e);
+            ErrLensRuntimeOptions.Apply(this);
+        }
+    }
+
+    internal static class ErrLensRuntimeOptions
+    {
+        private static readonly object Gate = new object();
+
+        private static int _version;
+        private static ErrLensColorPalette _current = ErrLensColorPalette.Default;
+
+        public static event EventHandler OptionsChanged;
+
+        public static int Version
+        {
+            get
             {
-                // show early startup notification (use VsShellUtilities to ensure dialog owned by VS)
-                try
+                lock (Gate)
                 {
-                    Microsoft.VisualStudio.Shell.VsShellUtilities.ShowMessageBox(
-                        this,
-                        "ErrLens package InitializeAsync called.",
-                        "ErrLens",
-                        Microsoft.VisualStudio.Shell.Interop.OLEMSGICON.OLEMSGICON_INFO,
-                        Microsoft.VisualStudio.Shell.Interop.OLEMSGBUTTON.OLEMSGBUTTON_OK,
-                        Microsoft.VisualStudio.Shell.Interop.OLEMSGDEFBUTTON.OLEMSGDEFBUTTON_FIRST);
-                }
-                catch
-                {
-                    // fallback to WPF message box
-                    try { System.Windows.MessageBox.Show("ErrLens package InitializeAsync called.", "ErrLens"); } catch { }
+                    return _version;
                 }
             }
-            catch { }
-            try
-            {
-                Logger.Log("Package InitializeAsync completed.");
-            }
-            catch { }
         }
 
-        #endregion
+        public static ErrLensColorPalette Current
+        {
+            get
+            {
+                lock (Gate)
+                {
+                    return _current;
+                }
+            }
+        }
+
+        public static void Apply(ErrLensOptionsPage page)
+        {
+            ErrLensColorPalette palette = page == null
+                ? ErrLensColorPalette.Default
+                : ErrLensColorPalette.From(page);
+
+            lock (Gate)
+            {
+                _current = palette;
+                unchecked
+                {
+                    _version++;
+                }
+            }
+
+            OptionsChanged?.Invoke(null, EventArgs.Empty);
+        }
+    }
+
+    internal sealed class ErrLensColorPalette
+    {
+        public static readonly ErrLensColorPalette Default = new ErrLensColorPalette(
+            Color.FromArgb(0xFF, 0xFF, 0x00, 0x00),
+            Color.FromArgb(0xFF, 0xFF, 0xFF, 0x00),
+            Color.FromArgb(0xFF, 0x00, 0x00, 0xFF),
+            true,
+            true);
+
+        public ErrLensColorPalette(Color errorColor, Color warningColor, Color hintColor, bool showWarnings, bool showHints)
+        {
+            ErrorColor = errorColor;
+            WarningColor = warningColor;
+            HintColor = hintColor;
+            ShowWarnings = showWarnings;
+            ShowHints = showHints;
+        }
+
+        public Color ErrorColor { get; }
+
+        public Color WarningColor { get; }
+
+        public Color HintColor { get; }
+
+        public Color MessageTextColor { get; } = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+
+        public bool ShowWarnings { get; }
+
+        public bool ShowHints { get; }
+
+        public static ErrLensColorPalette From(ErrLensOptionsPage page)
+        {
+            return new ErrLensColorPalette(
+                ParseColor(page.ErrorColor, Default.ErrorColor),
+                ParseColor(page.WarningColor, Default.WarningColor),
+                ParseColor(page.HintColor, Default.HintColor),
+                page.ShowWarnings,
+                page.ShowHints);
+        }
+
+        private static Color ParseColor(string value, Color fallback)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return fallback;
+            }
+
+            string trimmed = value.Trim();
+            try
+            {
+                if (trimmed.StartsWith("#", StringComparison.Ordinal))
+                {
+                    object converted = ColorConverter.ConvertFromString(trimmed);
+                    if (converted is Color parsed)
+                    {
+                        return parsed;
+                    }
+                }
+
+                string[] segments = trimmed.Split(',');
+                if (segments.Length == 3 || segments.Length == 4)
+                {
+                    int startIndex = 0;
+                    byte alpha = 0xFF;
+
+                    if (segments.Length == 4)
+                    {
+                        if (!byte.TryParse(segments[0].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out alpha))
+                        {
+                            return fallback;
+                        }
+
+                        startIndex = 1;
+                    }
+
+                    if (!byte.TryParse(segments[startIndex].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out byte red) ||
+                        !byte.TryParse(segments[startIndex + 1].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out byte green) ||
+                        !byte.TryParse(segments[startIndex + 2].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out byte blue))
+                    {
+                        return fallback;
+                    }
+
+                    return Color.FromArgb(alpha, red, green, blue);
+                }
+            }
+            catch
+            {
+                return fallback;
+            }
+
+            return fallback;
+        }
     }
 }

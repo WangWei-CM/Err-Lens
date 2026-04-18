@@ -47,11 +47,6 @@
   <ItemGroup>
     <Compile Include="ErrLensAdornmentLayer.cs" />
     <Compile Include="ErrorAdornmentManager.cs" />
-    <Compile Include="ErrorClassificationDefinition.cs" />
-    <Compile Include="ErrorClassificationFormat.cs" />
-    <Compile Include="ErrorTagger.cs" />
-    <Compile Include="ErrorTaggerProvider.cs" />
-    <Compile Include="Logger.cs" />
     <Compile Include="Properties\AssemblyInfo.cs" />
     <Compile Include="Err_LensPackage.cs" />
   </ItemGroup>
@@ -67,18 +62,6 @@
     <Reference Include="WindowsBase" />
   </ItemGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.CodeAnalysis">
-      <Version>5.0.0</Version>
-    </PackageReference>
-    <PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces">
-      <Version>5.0.0</Version>
-    </PackageReference>
-    <PackageReference Include="Microsoft.CodeAnalysis.Workspaces.Common">
-      <Version>5.0.0</Version>
-    </PackageReference>
-    <PackageReference Include="Microsoft.CodeAnalysis.Workspaces.MSBuild">
-      <Version>5.0.0</Version>
-    </PackageReference>
     <PackageReference Include="Microsoft.VisualStudio.SDK" Version="17.14.40265" ExcludeAssets="runtime" NoWarn="NU1604">
       <IncludeAssets>compile; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
     </PackageReference>
