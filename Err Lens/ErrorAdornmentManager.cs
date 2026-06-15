@@ -2,9 +2,12 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel.Composition;
+using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using System.Windows.Threading;
 using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.Text.Adornments;
@@ -47,14 +50,24 @@ namespace Err_Lens
     internal sealed class ErrorAdornmentController : IDisposable
     {
         private const double MessageHorizontalPadding = 6.0;
+        private const double MessageVerticalPadding = 0.5;
+        private const double MessageRowSpacing = 0.0;
         private const double InlineOverlapGap = 8.0;
+        private const double MessageCornerRadius = 3.0;
+        private const double ExpandGlyphSize = 8.0;
+        private const double ExpandGlyphHorizontalMargin = 4.0;
+        private const double MinimumBadgeWidth = 120.0;
+        private const string DefaultMessageFontFamilyName = "Consolas";
+        private const double DefaultMessageFontSize = 11.0;
+        private const int DetailSearchMessageMaxLength = 180;
+        private const string LearnSearchUriPrefix = "https://learn.microsoft.com/search/?terms=";
 
         private readonly IWpfTextView _view;
         private readonly ITagAggregator<IErrorTag> _errorTagAggregator;
         private readonly IAdornmentLayer _lineLayer;
         private readonly IAdornmentLayer _messageLayer;
         private readonly ErrLensViewState _viewState;
-        private readonly Dictionary<int, bool> _lineOverlapCache = new Dictionary<int, bool>();
+        private readonly Dictionary<int, LineOverlapCacheEntry> _lineOverlapCache = new Dictionary<int, LineOverlapCacheEntry>();
 
         private bool _isClosed;
         private bool _redrawPending;
@@ -168,7 +181,7 @@ namespace Err_Lens
             ITextSnapshot snapshot = _view.TextSnapshot;
             if (snapshot.Length == 0)
             {
-                _viewState.UpdateMessageRowLines(snapshot, new HashSet<int>());
+                _viewState.UpdateMessageLayouts(snapshot, new Dictionary<int, double>(), new HashSet<string>());
                 return;
             }
 
@@ -186,21 +199,21 @@ namespace Err_Lens
             Dictionary<int, LineDiagnosticInfo> diagnosticsByLine = CollectLineDiagnostics(snapshot, visibleSpans, options);
             if (diagnosticsByLine.Count == 0)
             {
-                _viewState.UpdateMessageRowLines(snapshot, new HashSet<int>());
+                _viewState.UpdateMessageLayouts(snapshot, new Dictionary<int, double>(), new HashSet<string>());
                 return;
             }
 
             EnsurePalette(options);
             EnsureLineOverlapCacheContext(snapshot.LineCount);
 
-            var linesNeedingExtraRow = new HashSet<int>();
-            Dictionary<int, BadgeLayout> badgeLayouts = BuildBadgeLayouts(viewLines, diagnosticsByLine, linesNeedingExtraRow);
+            var lineBottomSpaces = new Dictionary<int, double>();
+            var expandableMessageKeys = new HashSet<string>(StringComparer.Ordinal);
+            Dictionary<int, LineBadgeLayout> badgeLayouts = BuildBadgeLayouts(viewLines, diagnosticsByLine, lineBottomSpaces, expandableMessageKeys);
 
-            if (_viewState.UpdateMessageRowLines(snapshot, linesNeedingExtraRow))
+            if (_viewState.UpdateMessageLayouts(snapshot, lineBottomSpaces, expandableMessageKeys))
             {
-                // Trigger re-layout without repositioning the viewport.
-                _view.VisualElement.InvalidateMeasure();
-                _view.VisualElement.InvalidateArrange();
+                // Trigger line transform refresh immediately so expand/collapse updates without scrolling.
+                RequestImmediateLayoutRefresh();
                 QueueRedraw();
                 return;
             }
@@ -213,27 +226,28 @@ namespace Err_Lens
                     continue;
                 }
 
-                DrawLineBackground(line, info);
+                DrawLineBackground(line, info, options);
 
                 if (!line.IsLastTextViewLineForSnapshotLine)
                 {
                     continue;
                 }
 
-                if (badgeLayouts.TryGetValue(lineNumber, out BadgeLayout badgeLayout))
+                if (badgeLayouts.TryGetValue(lineNumber, out LineBadgeLayout badgeLayout))
                 {
                     bool renderBelow = _viewState.ShouldRenderMessageBelow(snapshot, lineNumber);
-                    DrawMessageBadge(line, info, badgeLayout, renderBelow);
+                    DrawMessageBadges(line, lineNumber, badgeLayout, renderBelow, options);
                 }
             }
         }
 
-        private Dictionary<int, BadgeLayout> BuildBadgeLayouts(
+        private Dictionary<int, LineBadgeLayout> BuildBadgeLayouts(
             ITextViewLineCollection viewLines,
             Dictionary<int, LineDiagnosticInfo> diagnosticsByLine,
-            HashSet<int> linesNeedingExtraRow)
+            Dictionary<int, double> lineBottomSpaces,
+            HashSet<string> expandableMessageKeys)
         {
-            var layouts = new Dictionary<int, BadgeLayout>();
+            var layouts = new Dictionary<int, LineBadgeLayout>();
 
             foreach (ITextViewLine line in viewLines)
             {
@@ -248,35 +262,221 @@ namespace Err_Lens
                     continue;
                 }
 
-                string badgeText = info.GetBadgeText();
-                if (string.IsNullOrEmpty(badgeText))
+                IReadOnlyList<DiagnosticEntry> diagnostics = info.Diagnostics;
+                if (diagnostics.Count == 0)
                 {
                     continue;
                 }
 
-                Size badgeSize = MeasureBadge(badgeText);
-                if (GetOrComputeLineOverlap(line, lineNumber, badgeSize.Width))
+                var rows = new List<BadgeLayout>(diagnostics.Count);
+                bool hasExpandedRow = false;
+                double totalRowsHeight = 0.0;
+
+                for (int index = 0; index < diagnostics.Count; index++)
                 {
-                    linesNeedingExtraRow.Add(lineNumber);
+                    DiagnosticEntry diagnostic = diagnostics[index];
+                    string expansionKey = BuildExpansionKey(lineNumber, diagnostic);
+                    bool isExpandable = diagnostic.IsExpandable;
+                    bool isExpanded = isExpandable && _viewState.IsMessageExpanded(expansionKey);
+                    string badgeText = diagnostic.GetDisplayMessage(isExpanded);
+                    if (string.IsNullOrWhiteSpace(badgeText))
+                    {
+                        continue;
+                    }
+
+                    Size badgeSize = MeasureBadge(badgeText, isExpanded, isExpandable);
+                    double rowHeight = Math.Max(
+                        ErrLensViewState.MinimumMessageRowHeight,
+                        badgeSize.Height + (MessageVerticalPadding * 2.0));
+
+                    if (rows.Count > 0)
+                    {
+                        totalRowsHeight += MessageRowSpacing;
+                    }
+
+                    totalRowsHeight += rowHeight;
+                    hasExpandedRow = hasExpandedRow || isExpanded;
+
+                    if (isExpandable)
+                    {
+                        expandableMessageKeys.Add(expansionKey);
+                    }
+
+                    Uri detailUri = BuildDiagnosticDetailUri(diagnostic);
+                    rows.Add(new BadgeLayout(
+                        badgeText,
+                        badgeSize,
+                        diagnostic.Severity,
+                        isExpandable,
+                        isExpanded,
+                        expansionKey,
+                        detailUri,
+                        rowHeight));
                 }
 
-                layouts[lineNumber] = new BadgeLayout(badgeText, badgeSize);
+                if (rows.Count == 0)
+                {
+                    continue;
+                }
+
+                bool renderBelow = rows.Count > 1 || hasExpandedRow;
+                if (!renderBelow)
+                {
+                    renderBelow = GetOrComputeLineOverlap(line, lineNumber, rows[0].Size.Width);
+                }
+
+                double bottomSpace = 0.0;
+                if (renderBelow)
+                {
+                    bottomSpace = Math.Max(ErrLensViewState.MinimumMessageRowHeight, totalRowsHeight);
+                    lineBottomSpaces[lineNumber] = bottomSpace;
+                }
+
+                layouts[lineNumber] = new LineBadgeLayout(rows, renderBelow, bottomSpace);
             }
 
             return layouts;
         }
 
+        private static string BuildExpansionKey(int lineNumber, DiagnosticEntry diagnostic)
+        {
+            return lineNumber + "|" + ((int)diagnostic.Severity) + "|" + diagnostic.Message;
+        }
+
+        // 输入单条诊断，优先解析错误码并生成精确文档地址；无法识别时回退到 Learn 搜索页；没有可搜索内容时返回 null。
+        private static Uri BuildDiagnosticDetailUri(DiagnosticEntry diagnostic)
+        {
+            if (diagnostic == null || string.IsNullOrWhiteSpace(diagnostic.Message))
+            {
+                return null;
+            }
+
+            // 诊断码通常比完整提示文本更稳定，例如 CS0103、CA1822、NETSDK1045。
+            string diagnosticCode = ExtractDiagnosticCodeToken(diagnostic.Message);
+            if (!string.IsNullOrWhiteSpace(diagnosticCode))
+            {
+                Uri knownUri = BuildKnownDiagnosticCodeUri(diagnosticCode);
+                if (knownUri != null)
+                {
+                    return knownUri;
+                }
+            }
+
+            // 未覆盖的语言服务仍可通过诊断码或截断后的消息文本进入 Microsoft Learn 搜索。
+            string query = NormalizeDetailSearchQuery(diagnosticCode, diagnostic.Message);
+            if (string.IsNullOrWhiteSpace(query))
+            {
+                return null;
+            }
+
+            return new Uri(LearnSearchUriPrefix + Uri.EscapeDataString(query), UriKind.Absolute);
+        }
+
+        // 输入诊断码字符串，将常见 .NET/VS 错误码映射到稳定的 Microsoft Learn 详情页；未知前缀返回 null。
+        private static Uri BuildKnownDiagnosticCodeUri(string diagnosticCode)
+        {
+            if (string.IsNullOrWhiteSpace(diagnosticCode))
+            {
+                return null;
+            }
+
+            // Learn 文档 URL 使用小写错误码；这里只接受“固定前缀 + 数字”的确定格式，避免把普通单词误判为文档路径。
+            string normalizedCode = diagnosticCode.Trim().ToLowerInvariant();
+            if (normalizedCode.StartsWith("cs", StringComparison.Ordinal) && HasNumericSuffix(normalizedCode, 2))
+            {
+                return new Uri("https://learn.microsoft.com/dotnet/csharp/language-reference/compiler-messages/" + normalizedCode, UriKind.Absolute);
+            }
+
+            if (normalizedCode.StartsWith("bc", StringComparison.Ordinal) && HasNumericSuffix(normalizedCode, 2))
+            {
+                return new Uri("https://learn.microsoft.com/dotnet/visual-basic/language-reference/error-messages/" + normalizedCode, UriKind.Absolute);
+            }
+
+            if (normalizedCode.StartsWith("ca", StringComparison.Ordinal) && HasNumericSuffix(normalizedCode, 2))
+            {
+                return new Uri("https://learn.microsoft.com/dotnet/fundamentals/code-analysis/quality-rules/" + normalizedCode, UriKind.Absolute);
+            }
+
+            if (normalizedCode.StartsWith("ide", StringComparison.Ordinal) && HasNumericSuffix(normalizedCode, 3))
+            {
+                return new Uri("https://learn.microsoft.com/dotnet/fundamentals/code-analysis/style-rules/" + normalizedCode, UriKind.Absolute);
+            }
+
+            if (normalizedCode.StartsWith("netsdk", StringComparison.Ordinal) && HasNumericSuffix(normalizedCode, 6))
+            {
+                return new Uri("https://learn.microsoft.com/dotnet/core/tools/sdk-errors/" + normalizedCode, UriKind.Absolute);
+            }
+
+            if (normalizedCode.StartsWith("msb", StringComparison.Ordinal) && HasNumericSuffix(normalizedCode, 3))
+            {
+                return new Uri("https://learn.microsoft.com/visualstudio/msbuild/errors/" + normalizedCode, UriKind.Absolute);
+            }
+
+            if (normalizedCode.StartsWith("nu", StringComparison.Ordinal) && HasNumericSuffix(normalizedCode, 2))
+            {
+                return new Uri("https://learn.microsoft.com/nuget/reference/errors-and-warnings/" + normalizedCode, UriKind.Absolute);
+            }
+
+            return null;
+        }
+
+        // 输入待检查文本和前缀长度，确认前缀之后全部为数字；返回 true 表示可作为错误码路径片段使用。
+        private static bool HasNumericSuffix(string value, int prefixLength)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.Length <= prefixLength)
+            {
+                return false;
+            }
+
+            // 逐字符检查比正则更轻量，也避免为编辑器频繁刷新路径引入额外分配。
+            for (int index = prefixLength; index < value.Length; index++)
+            {
+                if (!char.IsDigit(value[index]))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        // 输入可选诊断码和完整消息，生成用于搜索页的短查询文本；返回空字符串表示没有足够信息。
+        private static string NormalizeDetailSearchQuery(string diagnosticCode, string message)
+        {
+            if (!string.IsNullOrWhiteSpace(diagnosticCode))
+            {
+                return diagnosticCode.Trim();
+            }
+
+            // 复用现有消息归一化逻辑，把多行 tooltip 合并成适合 URL 查询的一行文本。
+            string normalizedMessage = NormalizeMessage(message);
+            if (string.IsNullOrWhiteSpace(normalizedMessage))
+            {
+                return string.Empty;
+            }
+
+            normalizedMessage = normalizedMessage.Replace('\n', ' ');
+            if (normalizedMessage.Length > DetailSearchMessageMaxLength)
+            {
+                // 限制查询长度，避免超长编译器提示生成笨重 URL。
+                normalizedMessage = normalizedMessage.Substring(0, DetailSearchMessageMaxLength).TrimEnd();
+            }
+
+            return normalizedMessage;
+        }
+
         private bool GetOrComputeLineOverlap(ITextViewLine line, int lineNumber, double badgeWidth)
         {
-            if (_lineOverlapCache.TryGetValue(lineNumber, out bool overlaps))
+            if (_lineOverlapCache.TryGetValue(lineNumber, out LineOverlapCacheEntry cached) &&
+                AreClose(cached.BadgeWidth, badgeWidth))
             {
-                return overlaps;
+                return cached.Overlaps;
             }
 
             double inlineLeft = GetInlineBadgeLeft(badgeWidth);
             double textRight = GetLineTextRight(line);
-            overlaps = inlineLeft < textRight + InlineOverlapGap;
-            _lineOverlapCache[lineNumber] = overlaps;
+            bool overlaps = inlineLeft < textRight + InlineOverlapGap;
+            _lineOverlapCache[lineNumber] = new LineOverlapCacheEntry(badgeWidth, overlaps);
 
             return overlaps;
         }
@@ -413,15 +613,64 @@ namespace Err_Lens
             return Math.Abs(left - right) < 0.1;
         }
 
-        private void DrawLineBackground(ITextViewLine line, LineDiagnosticInfo info)
+        private void DrawLineBackground(ITextViewLine line, LineDiagnosticInfo info, ErrLensColorPalette options)
         {
+            if (options != null && !options.EnableLineAndBoxColoring)
+            {
+                return;
+            }
+
+            if ((options == null || !options.UseLineOutlineInsteadOfFill) && info.Diagnostics.Count > 1)
+            {
+                var segmentedBackground = new Grid
+                {
+                    Width = Math.Max(1.0, _view.ViewportWidth),
+                    Height = Math.Max(1.0, line.Height),
+                    IsHitTestVisible = false,
+                    ClipToBounds = true
+                };
+
+                for (int i = 0; i < info.Diagnostics.Count; i++)
+                {
+                    DiagnosticEntry diagnostic = info.Diagnostics[i];
+                    segmentedBackground.RowDefinitions.Add(new RowDefinition
+                    {
+                        Height = new GridLength(1.0, GridUnitType.Star)
+                    });
+
+                    var row = new Border
+                    {
+                        Background = GetLineBrush(diagnostic.Severity)
+                    };
+
+                    Grid.SetRow(row, i);
+                    segmentedBackground.Children.Add(row);
+                }
+
+                Canvas.SetLeft(segmentedBackground, _view.ViewportLeft);
+                Canvas.SetTop(segmentedBackground, line.Top);
+                _lineLayer.AddAdornment(AdornmentPositioningBehavior.OwnerControlled, null, segmentedBackground, segmentedBackground, null);
+                return;
+            }
+
+            Brush lineBrush = GetLineBrush(info.HighestSeverity);
             var rect = new Border
             {
                 Width = Math.Max(1.0, _view.ViewportWidth),
                 Height = Math.Max(1.0, line.Height),
-                Background = GetLineBrush(info.HighestSeverity),
                 IsHitTestVisible = false
             };
+
+            if (options != null && options.UseLineOutlineInsteadOfFill)
+            {
+                rect.Background = Brushes.Transparent;
+                rect.BorderBrush = lineBrush;
+                rect.BorderThickness = new Thickness(options.LineOutlineThickness);
+            }
+            else
+            {
+                rect.Background = lineBrush;
+            }
 
             Canvas.SetLeft(rect, _view.ViewportLeft);
             Canvas.SetTop(rect, line.Top);
@@ -429,49 +678,244 @@ namespace Err_Lens
             _lineLayer.AddAdornment(AdornmentPositioningBehavior.OwnerControlled, null, rect, rect, null);
         }
 
-        private void DrawMessageBadge(ITextViewLine line, LineDiagnosticInfo info, BadgeLayout layout, bool renderBelow)
+        private void DrawMessageBadges(ITextViewLine line, int lineNumber, LineBadgeLayout lineLayout, bool renderBelow, ErrLensColorPalette options)
+        {
+            if (lineLayout == null || lineLayout.Rows.Count == 0)
+            {
+                return;
+            }
+
+            bool coloringEnabled = options == null || options.EnableLineAndBoxColoring;
+            bool fillMessageBackground = coloringEnabled && (options == null || options.FillMessageBackground);
+            bool colorMessageText = options == null || options.ColorMessageText;
+            if (!renderBelow)
+            {
+                BadgeLayout inlineRow = lineLayout.Rows[0];
+                Brush inlineTextBrush = colorMessageText
+                    ? GetSeverityTextBrush(inlineRow.Severity)
+                    : _palette.MessageForegroundBrush;
+
+                Border inlineBadge = CreateBadgeElement(
+                    inlineRow.Text,
+                    inlineRow.IsExpanded,
+                    inlineRow.IsExpandable,
+                    inlineTextBrush,
+                    fillMessageBackground ? GetMessageBrush(inlineRow.Severity) : Brushes.Transparent,
+                    inlineRow.ExpansionKey,
+                    inlineRow.DetailUri,
+                    true);
+
+                double inlineX = GetInlineBadgeLeft(inlineRow.Size.Width);
+                double inlineY = line.Top + Math.Max(0.0, (line.Height - inlineRow.Size.Height) / 2.0);
+
+                Canvas.SetLeft(inlineBadge, inlineX);
+                Canvas.SetTop(inlineBadge, inlineY);
+                _messageLayer.AddAdornment(AdornmentPositioningBehavior.OwnerControlled, null, inlineBadge, inlineBadge, null);
+                return;
+            }
+
+            double messageRowHeight = Math.Max(
+                ErrLensViewState.MinimumMessageRowHeight,
+                _viewState.GetMessageBottomSpace(line.Start.Snapshot, lineNumber));
+            double currentTop = line.Bottom - messageRowHeight;
+
+            for (int i = 0; i < lineLayout.Rows.Count; i++)
+            {
+                BadgeLayout row = lineLayout.Rows[i];
+                Brush rowTextBrush = colorMessageText
+                    ? GetSeverityTextBrush(row.Severity)
+                    : _palette.MessageForegroundBrush;
+
+                Border badge = CreateBadgeElement(
+                    row.Text,
+                    row.IsExpanded,
+                    row.IsExpandable,
+                    rowTextBrush,
+                    fillMessageBackground ? GetMessageBrush(row.Severity) : Brushes.Transparent,
+                    row.ExpansionKey,
+                    row.DetailUri,
+                    true);
+
+                double x = GetInlineBadgeLeft(row.Size.Width);
+                double y = currentTop + Math.Max(0.0, (row.RowHeight - row.Size.Height) / 2.0);
+
+                Canvas.SetLeft(badge, x);
+                Canvas.SetTop(badge, y);
+                _messageLayer.AddAdornment(AdornmentPositioningBehavior.OwnerControlled, null, badge, badge, null);
+
+                currentTop += row.RowHeight;
+                if (i < lineLayout.Rows.Count - 1)
+                {
+                    currentTop += MessageRowSpacing;
+                }
+            }
+        }
+
+        private Border CreateBadgeElement(
+            string text,
+            bool expanded,
+            bool expandable,
+            Brush textBrush,
+            Brush backgroundBrush,
+            string expansionKey,
+            Uri detailUri,
+            bool enableInteraction)
         {
             var textBlock = new TextBlock
             {
-                Text = layout.Text,
-                Foreground = _palette.MessageForegroundBrush,
-                FontSize = 11,
-                Margin = new Thickness(6, 1, 6, 1),
-                TextTrimming = TextTrimming.CharacterEllipsis
+                Text = text,
+                Foreground = textBrush,
+                FontFamily = _palette.MessageFontFamily,
+                FontSize = _palette.MessageFontSize,
+                Margin = new Thickness(MessageHorizontalPadding, MessageVerticalPadding, MessageHorizontalPadding, MessageVerticalPadding),
+                TextTrimming = expanded ? TextTrimming.None : TextTrimming.CharacterEllipsis,
+                TextWrapping = expanded ? TextWrapping.Wrap : TextWrapping.NoWrap,
+                VerticalAlignment = VerticalAlignment.Center
             };
+
+            var layoutRoot = new DockPanel
+            {
+                LastChildFill = true
+            };
+
+            if (expandable)
+            {
+                Path expandGlyph = CreateExpandGlyph(expanded, textBrush);
+                DockPanel.SetDock(expandGlyph, Dock.Right);
+                layoutRoot.Children.Add(expandGlyph);
+
+                if (enableInteraction)
+                {
+                    expandGlyph.Cursor = Cursors.Hand;
+                    expandGlyph.MouseLeftButtonDown += (sender, e) =>
+                    {
+                        e.Handled = true;
+                        ToggleMessageExpansion(expansionKey);
+                    };
+                }
+            }
+
+            layoutRoot.Children.Add(textBlock);
 
             var badge = new Border
             {
-                Child = textBlock,
-                Background = GetMessageBrush(info.MessageSeverity),
-                CornerRadius = new CornerRadius(3),
-                IsHitTestVisible = false
+                Child = layoutRoot,
+                Background = backgroundBrush,
+                CornerRadius = new CornerRadius(MessageCornerRadius),
+                Cursor = enableInteraction && detailUri != null ? Cursors.Hand : null,
+                IsHitTestVisible = enableInteraction && (detailUri != null || expandable),
+                MaxWidth = GetBadgeMaxWidth()
             };
 
-            double x = GetInlineBadgeLeft(layout.Size.Width);
-            double y;
-
-            if (renderBelow)
+            if (enableInteraction && detailUri != null)
             {
-                // line.Bottom already includes the extra row from line transform.
-                // Keep the badge inside that row instead of placing it below the line box.
-                double messageRowTop = line.Bottom - ErrLensViewState.MessageRowHeight;
-                y = messageRowTop + Math.Max(0.0, (ErrLensViewState.MessageRowHeight - layout.Size.Height) / 2.0);
-            }
-            else
-            {
-                y = line.Top + Math.Max(0.0, (line.Height - layout.Size.Height) / 2.0);
+                badge.ToolTip = ErrLensUiLanguage.IsChinese ? "打开错误详细信息" : "Open diagnostic details";
+                badge.MouseLeftButtonDown += (sender, e) =>
+                {
+                    // 鼠标按下时立即标记事件，避免编辑器同时处理光标定位。
+                    e.Handled = true;
+                    OpenDiagnosticDetail(detailUri);
+                };
             }
 
-            Canvas.SetLeft(badge, x);
-            Canvas.SetTop(badge, y);
+            return badge;
+        }
 
-            _messageLayer.AddAdornment(AdornmentPositioningBehavior.OwnerControlled, null, badge, badge, null);
+        private static Path CreateExpandGlyph(bool expanded, Brush foreground)
+        {
+            return new Path
+            {
+                Width = ExpandGlyphSize,
+                Height = ExpandGlyphSize,
+                Stretch = Stretch.Fill,
+                Fill = foreground,
+                Margin = new Thickness(ExpandGlyphHorizontalMargin, 0.0, ExpandGlyphHorizontalMargin, 0.0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Data = Geometry.Parse(expanded ? "M0,0 L1,0 L0.5,1 Z" : "M0,0 L1,0.5 L0,1 Z")
+            };
+        }
+
+        private void ToggleMessageExpansion(string expansionKey)
+        {
+            if (string.IsNullOrWhiteSpace(expansionKey) || !_viewState.ToggleMessageExpanded(expansionKey))
+            {
+                return;
+            }
+
+            // Expansion can change line heights and overlap decisions; re-evaluate once immediately.
+            InvalidateLineOverlapCache();
+            RequestImmediateLayoutRefresh();
+            QueueRedraw();
+        }
+
+        private static void OpenDiagnosticDetail(Uri detailUri)
+        {
+            if (detailUri == null)
+            {
+                return;
+            }
+
+            try
+            {
+                // 使用 ShellExecute 交给系统默认浏览器处理，避免 VS 扩展进程直接依赖某个浏览器路径。
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = detailUri.AbsoluteUri,
+                    UseShellExecute = true
+                });
+            }
+            catch
+            {
+                // 打开帮助页面失败时不打断编辑器输入流程；下一次点击仍可重试。
+            }
+        }
+
+        private void RequestImmediateLayoutRefresh()
+        {
+            if (_isClosed)
+            {
+                return;
+            }
+
+            _view.QueueSpaceReservationStackRefresh();
+
+            if (_view.InLayout)
+            {
+                _view.VisualElement.InvalidateMeasure();
+                _view.VisualElement.InvalidateArrange();
+                return;
+            }
+
+            ITextViewLineCollection currentLines = _view.TextViewLines;
+            ITextViewLine anchorLine = currentLines == null ? null : currentLines.FirstVisibleLine;
+            if (anchorLine == null)
+            {
+                _view.VisualElement.InvalidateMeasure();
+                _view.VisualElement.InvalidateArrange();
+                return;
+            }
+
+            double anchorDistanceFromTop = Math.Max(0.0, anchorLine.Top - _view.ViewportTop);
+            try
+            {
+                _view.DisplayTextLineContainingBufferPosition(anchorLine.Start, anchorDistanceFromTop, ViewRelativePosition.Top);
+            }
+            catch
+            {
+                _view.VisualElement.InvalidateMeasure();
+                _view.VisualElement.InvalidateArrange();
+            }
         }
 
         private double GetInlineBadgeLeft(double badgeWidth)
         {
             return _view.ViewportLeft + Math.Max(MessageHorizontalPadding, _view.ViewportWidth - badgeWidth - MessageHorizontalPadding);
+        }
+
+        private double GetBadgeMaxWidth()
+        {
+            double availableWidth = Math.Max(1.0, _view.ViewportWidth - (MessageHorizontalPadding * 2.0));
+            return Math.Max(MinimumBadgeWidth, availableWidth);
         }
 
         private static double GetLineTextRight(ITextViewLine line)
@@ -494,23 +938,19 @@ namespace Err_Lens
             return right;
         }
 
-        private static Size MeasureBadge(string text)
+        private Size MeasureBadge(string text, bool expanded, bool expandable)
         {
-            var textBlock = new TextBlock
-            {
-                Text = text,
-                FontSize = 11,
-                Margin = new Thickness(6, 1, 6, 1),
-                TextTrimming = TextTrimming.CharacterEllipsis
-            };
+            Border badge = CreateBadgeElement(
+                text,
+                expanded,
+                expandable,
+                Brushes.White,
+                Brushes.Transparent,
+                string.Empty,
+                null,
+                false);
 
-            var badge = new Border
-            {
-                Child = textBlock,
-                CornerRadius = new CornerRadius(3)
-            };
-
-            badge.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+            badge.Measure(new Size(GetBadgeMaxWidth(), double.PositiveInfinity));
             return badge.DesiredSize;
         }
 
@@ -537,6 +977,19 @@ namespace Err_Lens
                     return _palette.HintMessageBrush;
                 default:
                     return _palette.ErrorMessageBrush;
+            }
+        }
+
+        private Brush GetSeverityTextBrush(ErrorSeverity severity)
+        {
+            switch (severity)
+            {
+                case ErrorSeverity.Warning:
+                    return _palette.WarningTextBrush;
+                case ErrorSeverity.Hint:
+                    return _palette.HintTextBrush;
+                default:
+                    return _palette.ErrorTextBrush;
             }
         }
 
@@ -594,34 +1047,348 @@ namespace Err_Lens
 
         private static string ExtractMessage(object tooltipContent)
         {
-            if (tooltipContent == null)
+            var candidates = new List<string>();
+            CollectMessageCandidates(tooltipContent, candidates, 0);
+            string description = SelectBestMessageCandidate(candidates);
+            string code = SelectDiagnosticCodeCandidate(candidates);
+            return NormalizeMessage(ComposeDiagnosticMessage(code, description));
+        }
+
+        private static void CollectMessageCandidates(object tooltipContent, IList<string> candidates, int depth)
+        {
+            if (tooltipContent == null || candidates == null || depth > 8)
             {
-                return string.Empty;
+                return;
             }
 
             if (tooltipContent is string message)
             {
-                return NormalizeMessage(message);
+                AddMessageCandidate(candidates, message);
+                return;
             }
 
-            if (tooltipContent is IEnumerable collection)
+            if (tooltipContent is ClassifiedTextElement classifiedTextElement)
             {
-                foreach (object item in collection)
-                {
-                    if (item == null)
-                    {
-                        continue;
-                    }
+                string runsText = ExtractClassifiedTextRuns(classifiedTextElement.Runs);
+                AddMessageCandidate(candidates, runsText);
+            }
 
-                    string text = NormalizeMessage(item.ToString());
-                    if (!string.IsNullOrWhiteSpace(text))
-                    {
-                        return text;
-                    }
+            if (tooltipContent is ContainerElement containerElement)
+            {
+                CollectCandidatesFromCollection(containerElement.Elements, candidates, depth + 1);
+            }
+
+            else if (tooltipContent is IEnumerable collection)
+            {
+                CollectCandidatesFromCollection(collection, candidates, depth + 1);
+            }
+
+            string fallback = tooltipContent.ToString();
+            if (!LooksLikeTypeName(fallback, tooltipContent.GetType()))
+            {
+                AddMessageCandidate(candidates, fallback);
+            }
+        }
+
+        private static void CollectCandidatesFromCollection(IEnumerable collection, IList<string> candidates, int depth)
+        {
+            if (collection == null || candidates == null)
+            {
+                return;
+            }
+
+            foreach (object item in collection)
+            {
+                CollectMessageCandidates(item, candidates, depth);
+            }
+        }
+
+        private static void AddMessageCandidate(IList<string> candidates, string candidate)
+        {
+            if (candidates == null || string.IsNullOrWhiteSpace(candidate))
+            {
+                return;
+            }
+
+            string normalized = NormalizeMessage(candidate);
+            if (!string.IsNullOrWhiteSpace(normalized))
+            {
+                candidates.Add(normalized);
+            }
+        }
+
+        private static string ExtractClassifiedTextRuns(IEnumerable<ClassifiedTextRun> runs)
+        {
+            if (runs == null)
+            {
+                return string.Empty;
+            }
+
+            string result = string.Empty;
+            foreach (ClassifiedTextRun run in runs)
+            {
+                if (run == null || string.IsNullOrWhiteSpace(run.Text))
+                {
+                    continue;
+                }
+
+                result += run.Text;
+            }
+
+            return result;
+        }
+
+        private static string SelectBestMessageCandidate(IList<string> candidates)
+        {
+            if (candidates == null || candidates.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            string best = string.Empty;
+            int bestScore = int.MinValue;
+
+            foreach (string candidate in candidates)
+            {
+                int score = ScoreMessageCandidate(candidate);
+                if (score > bestScore)
+                {
+                    best = candidate;
+                    bestScore = score;
                 }
             }
 
-            return NormalizeMessage(tooltipContent.ToString());
+            return best;
+        }
+
+        private static string SelectDiagnosticCodeCandidate(IList<string> candidates)
+        {
+            if (candidates == null || candidates.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            foreach (string candidate in candidates)
+            {
+                string token = ExtractDiagnosticCodeToken(candidate);
+                if (!string.IsNullOrWhiteSpace(token))
+                {
+                    return token;
+                }
+            }
+
+            return string.Empty;
+        }
+
+        private static string ComposeDiagnosticMessage(string code, string description)
+        {
+            if (string.IsNullOrWhiteSpace(code))
+            {
+                return description ?? string.Empty;
+            }
+
+            if (string.IsNullOrWhiteSpace(description))
+            {
+                return code;
+            }
+
+            if (description.IndexOf(code, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                return description;
+            }
+
+            if (IsLikelyDiagnosticCodeOnly(description))
+            {
+                return code;
+            }
+
+            return code + ": " + description;
+        }
+
+        private static string ExtractDiagnosticCodeToken(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return string.Empty;
+            }
+
+            string[] tokens = message.Split(new[] { ' ', '\t', ':', '：', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>' }, StringSplitOptions.RemoveEmptyEntries);
+            foreach (string raw in tokens)
+            {
+                string token = raw.Trim().Trim('.', '!', '?', '"', '\'', '`');
+                if (!IsLikelyDiagnosticCodeOnly(token))
+                {
+                    continue;
+                }
+
+                if (CountDigits(token) < 2)
+                {
+                    continue;
+                }
+
+                return token;
+            }
+
+            return string.Empty;
+        }
+
+        private static int ScoreMessageCandidate(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return int.MinValue;
+            }
+
+            int score = message.Length;
+
+            if (IsLikelyDiagnosticCodeOnly(message))
+            {
+                score -= 1000;
+            }
+
+            if (ContainsWhitespace(message))
+            {
+                score += 40;
+            }
+
+            if (ContainsLetter(message))
+            {
+                score += 20;
+            }
+
+            if (ContainsCjkCharacter(message))
+            {
+                score += 25;
+            }
+
+            if (message.IndexOf(':') >= 0 || message.IndexOf('：') >= 0)
+            {
+                score += 10;
+            }
+
+            if (!ContainsWhitespace(message) && message.Length <= 12)
+            {
+                score -= 60;
+            }
+
+            return score;
+        }
+
+        private static bool IsLikelyDiagnosticCodeOnly(string message)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return false;
+            }
+
+            string trimmed = message.Trim();
+            if (trimmed.Length < 3 || trimmed.Length > 12)
+            {
+                return false;
+            }
+
+            int index = 0;
+            while (index < trimmed.Length && char.IsLetter(trimmed[index]))
+            {
+                index++;
+            }
+
+            if (index == 0 || index == trimmed.Length)
+            {
+                return false;
+            }
+
+            while (index < trimmed.Length && char.IsDigit(trimmed[index]))
+            {
+                index++;
+            }
+
+            return index == trimmed.Length;
+        }
+
+        private static int CountDigits(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return 0;
+            }
+
+            int count = 0;
+            foreach (char ch in value)
+            {
+                if (char.IsDigit(ch))
+                {
+                    count++;
+                }
+            }
+
+            return count;
+        }
+
+        private static bool ContainsWhitespace(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return false;
+            }
+
+            foreach (char ch in value)
+            {
+                if (char.IsWhiteSpace(ch))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ContainsLetter(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return false;
+            }
+
+            foreach (char ch in value)
+            {
+                if (char.IsLetter(ch))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool ContainsCjkCharacter(string value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return false;
+            }
+
+            foreach (char ch in value)
+            {
+                if (ch >= '\u4E00' && ch <= '\u9FFF')
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        private static bool LooksLikeTypeName(string value, Type type)
+        {
+            if (string.IsNullOrWhiteSpace(value) || type == null)
+            {
+                return false;
+            }
+
+            string trimmed = value.Trim();
+            return string.Equals(trimmed, type.FullName, StringComparison.Ordinal) ||
+                string.Equals(trimmed, type.Name, StringComparison.Ordinal);
         }
 
         private static string NormalizeMessage(string value)
@@ -631,12 +1398,27 @@ namespace Err_Lens
                 return string.Empty;
             }
 
-            string normalized = value.Replace("\r", " ").Replace("\n", " ").Trim();
-            if (normalized.Length > 96)
+            string normalized = value.Replace("\r\n", "\n").Replace('\r', '\n');
+            string[] lines = normalized.Split(new[] { '\n' }, StringSplitOptions.None);
+            var cleanedLines = new List<string>(lines.Length);
+
+            foreach (string line in lines)
             {
-                normalized = normalized.Substring(0, 96) + "...";
+                string trimmed = line == null ? string.Empty : line.Trim();
+                if (trimmed.Length == 0)
+                {
+                    continue;
+                }
+
+                cleanedLines.Add(trimmed);
             }
 
+            if (cleanedLines.Count == 0)
+            {
+                return string.Empty;
+            }
+
+            normalized = string.Join("\n", cleanedLines);
             return normalized;
         }
 
@@ -656,11 +1438,8 @@ namespace Err_Lens
                 (byte)Math.Max(0, Math.Min(255, (int)Math.Round(color.B * factor))));
         }
 
-        private static Brush CreateLineGradientBrush(Color baseColor)
+        private static Brush CreateLineGradientBrush(Color baseColor, byte leftAlpha, byte rightAlpha)
         {
-            byte rightAlpha = (byte)Math.Max(90, Math.Min(170, (int)Math.Round(baseColor.A * 0.55)));
-            byte leftAlpha = (byte)Math.Max(16, rightAlpha / 5);
-
             var left = Color.FromArgb(leftAlpha, baseColor.R, baseColor.G, baseColor.B);
             var right = Color.FromArgb(rightAlpha, baseColor.R, baseColor.G, baseColor.B);
 
@@ -677,6 +1456,40 @@ namespace Err_Lens
             return brush;
         }
 
+        private static Brush CreateLineSolidBrush(Color baseColor, byte alpha)
+        {
+            Color color = Color.FromArgb(alpha, baseColor.R, baseColor.G, baseColor.B);
+            return CreateFrozenBrush(color);
+        }
+
+        private static FontFamily CreateMessageFontFamily(string fontFamilyName)
+        {
+            string resolved = string.IsNullOrWhiteSpace(fontFamilyName) ? DefaultMessageFontFamilyName : fontFamilyName.Trim();
+            try
+            {
+                return new FontFamily(resolved);
+            }
+            catch
+            {
+                return new FontFamily(DefaultMessageFontFamilyName);
+            }
+        }
+
+        private static double NormalizeMessageFontSize(double fontSize)
+        {
+            if (double.IsNaN(fontSize) || double.IsInfinity(fontSize))
+            {
+                return DefaultMessageFontSize;
+            }
+
+            if (fontSize < 6.0 || fontSize > 72.0)
+            {
+                return DefaultMessageFontSize;
+            }
+
+            return fontSize;
+        }
+
         private sealed class RenderPalette
         {
             private RenderPalette(
@@ -686,7 +1499,12 @@ namespace Err_Lens
                 Brush errorMessageBrush,
                 Brush warningMessageBrush,
                 Brush hintMessageBrush,
-                Brush messageForegroundBrush)
+                Brush messageForegroundBrush,
+                Brush errorTextBrush,
+                Brush warningTextBrush,
+                Brush hintTextBrush,
+                FontFamily messageFontFamily,
+                double messageFontSize)
             {
                 ErrorLineBrush = errorLineBrush;
                 WarningLineBrush = warningLineBrush;
@@ -695,6 +1513,11 @@ namespace Err_Lens
                 WarningMessageBrush = warningMessageBrush;
                 HintMessageBrush = hintMessageBrush;
                 MessageForegroundBrush = messageForegroundBrush;
+                ErrorTextBrush = errorTextBrush;
+                WarningTextBrush = warningTextBrush;
+                HintTextBrush = hintTextBrush;
+                MessageFontFamily = messageFontFamily;
+                MessageFontSize = messageFontSize;
             }
 
             public Brush ErrorLineBrush { get; }
@@ -711,6 +1534,16 @@ namespace Err_Lens
 
             public Brush MessageForegroundBrush { get; }
 
+            public Brush ErrorTextBrush { get; }
+
+            public Brush WarningTextBrush { get; }
+
+            public Brush HintTextBrush { get; }
+
+            public FontFamily MessageFontFamily { get; }
+
+            public double MessageFontSize { get; }
+
             public static RenderPalette From(ErrLensColorPalette colors)
             {
                 Color errorBadgeColor = colors.ErrorColor;
@@ -722,41 +1555,172 @@ namespace Err_Lens
                 Color hintBadgeColor = colors.HintColor;
                 hintBadgeColor.A = 0xFF;
 
+                Brush errorLineBrush = colors.UseGradientBackground
+                    ? CreateLineGradientBrush(colors.ErrorColor, colors.LineGradientLeftAlpha, colors.LineGradientRightAlpha)
+                    : CreateLineSolidBrush(colors.ErrorColor, colors.LineGradientRightAlpha);
+
+                Brush warningLineBrush = colors.UseGradientBackground
+                    ? CreateLineGradientBrush(colors.WarningColor, colors.LineGradientLeftAlpha, colors.LineGradientRightAlpha)
+                    : CreateLineSolidBrush(colors.WarningColor, colors.LineGradientRightAlpha);
+
+                Brush hintLineBrush = colors.UseGradientBackground
+                    ? CreateLineGradientBrush(colors.HintColor, colors.LineGradientLeftAlpha, colors.LineGradientRightAlpha)
+                    : CreateLineSolidBrush(colors.HintColor, colors.LineGradientRightAlpha);
+
+                FontFamily messageFontFamily = CreateMessageFontFamily(colors.MessageFontFamily);
+                double messageFontSize = NormalizeMessageFontSize(colors.MessageFontSize);
+
                 return new RenderPalette(
-                    CreateLineGradientBrush(colors.ErrorColor),
-                    CreateLineGradientBrush(colors.WarningColor),
-                    CreateLineGradientBrush(colors.HintColor),
+                    errorLineBrush,
+                    warningLineBrush,
+                    hintLineBrush,
                     CreateFrozenBrush(errorBadgeColor),
                     CreateFrozenBrush(warningBadgeColor),
                     CreateFrozenBrush(hintBadgeColor),
-                    CreateFrozenBrush(colors.MessageTextColor));
+                    CreateFrozenBrush(colors.MessageTextColor),
+                    CreateFrozenBrush(colors.ErrorColor),
+                    CreateFrozenBrush(colors.WarningColor),
+                    CreateFrozenBrush(colors.HintColor),
+                    messageFontFamily,
+                    messageFontSize);
             }
+        }
+
+        private sealed class LineBadgeLayout
+        {
+            public LineBadgeLayout(IReadOnlyList<BadgeLayout> rows, bool renderBelow, double totalHeight)
+            {
+                Rows = rows;
+                RenderBelow = renderBelow;
+                TotalHeight = totalHeight;
+            }
+
+            public IReadOnlyList<BadgeLayout> Rows { get; }
+
+            public bool RenderBelow { get; }
+
+            public double TotalHeight { get; }
         }
 
         private sealed class BadgeLayout
         {
-            public BadgeLayout(string text, Size size)
+            public BadgeLayout(
+                string text,
+                Size size,
+                ErrorSeverity severity,
+                bool isExpandable,
+                bool isExpanded,
+                string expansionKey,
+                Uri detailUri,
+                double rowHeight)
             {
                 Text = text;
                 Size = size;
+                Severity = severity;
+                IsExpandable = isExpandable;
+                IsExpanded = isExpanded;
+                ExpansionKey = expansionKey;
+                DetailUri = detailUri;
+                RowHeight = rowHeight;
             }
 
             public string Text { get; }
 
             public Size Size { get; }
+
+            public ErrorSeverity Severity { get; }
+
+            public bool IsExpandable { get; }
+
+            public bool IsExpanded { get; }
+
+            public string ExpansionKey { get; }
+
+            public Uri DetailUri { get; }
+
+            public double RowHeight { get; }
+        }
+
+        private sealed class LineOverlapCacheEntry
+        {
+            public LineOverlapCacheEntry(double badgeWidth, bool overlaps)
+            {
+                BadgeWidth = badgeWidth;
+                Overlaps = overlaps;
+            }
+
+            public double BadgeWidth { get; }
+
+            public bool Overlaps { get; }
+        }
+
+        private sealed class DiagnosticEntry
+        {
+            private const int CollapsedMessageLength = 120;
+
+            public DiagnosticEntry(ErrorSeverity severity, string message)
+            {
+                Severity = severity;
+                Message = message ?? string.Empty;
+            }
+
+            public ErrorSeverity Severity { get; }
+
+            public string Message { get; }
+
+            public bool IsExpandable => Message.IndexOf('\n') >= 0;
+
+            public string GetDisplayMessage(bool expanded)
+            {
+                if (expanded)
+                {
+                    return Message;
+                }
+
+                return CollapseMessageToSingleLine(Message);
+            }
+
+            private static string CollapseMessageToSingleLine(string message)
+            {
+                if (string.IsNullOrWhiteSpace(message))
+                {
+                    return string.Empty;
+                }
+
+                string singleLine = message;
+                int newLineIndex = singleLine.IndexOf('\n');
+                bool hadMoreLines = newLineIndex >= 0;
+                if (hadMoreLines)
+                {
+                    singleLine = singleLine.Substring(0, newLineIndex);
+                }
+
+                singleLine = singleLine.Trim();
+                if (singleLine.Length > CollapsedMessageLength)
+                {
+                    singleLine = singleLine.Substring(0, CollapsedMessageLength).TrimEnd() + "...";
+                    hadMoreLines = true;
+                }
+
+                if (hadMoreLines && singleLine.Length > 0 && !singleLine.EndsWith("...", StringComparison.Ordinal))
+                {
+                    singleLine += " ...";
+                }
+
+                return singleLine;
+            }
         }
 
         private sealed class LineDiagnosticInfo
         {
-            private const int MaxTrackedMessages = 8;
+            private const int MaxTrackedDiagnostics = 16;
+
+            private readonly List<DiagnosticEntry> _diagnostics = new List<DiagnosticEntry>();
+            private readonly HashSet<string> _dedupe = new HashSet<string>(StringComparer.Ordinal);
 
             public ErrorSeverity HighestSeverity { get; private set; } = ErrorSeverity.Hint;
 
-            public ErrorSeverity MessageSeverity { get; private set; } = ErrorSeverity.Hint;
-
-            public int MessageCount { get; private set; }
-
-            public string FirstMessage { get; private set; }
+            public IReadOnlyList<DiagnosticEntry> Diagnostics => _diagnostics;
 
             public void AddDiagnostic(ErrorSeverity severity, string message)
             {
@@ -765,46 +1729,36 @@ namespace Err_Lens
                     HighestSeverity = severity;
                 }
 
-                if (MessageCount == 0)
-                {
-                    MessageSeverity = severity;
-                }
+                string normalizedMessage = string.IsNullOrWhiteSpace(message)
+                    ? GetFallbackMessage(severity)
+                    : message.Trim();
 
-                if (string.IsNullOrWhiteSpace(message) || MessageCount >= MaxTrackedMessages)
+                string dedupeKey = ((int)severity) + "\u001F" + normalizedMessage;
+                if (_dedupe.Contains(dedupeKey))
                 {
                     return;
                 }
 
-                if (MessageCount == 0)
+                if (_diagnostics.Count >= MaxTrackedDiagnostics)
                 {
-                    FirstMessage = message;
-                    MessageSeverity = severity;
+                    return;
                 }
 
-                MessageCount++;
+                _dedupe.Add(dedupeKey);
+                _diagnostics.Add(new DiagnosticEntry(severity, normalizedMessage));
             }
 
-            public string GetBadgeText()
+            private static string GetFallbackMessage(ErrorSeverity severity)
             {
-                if (string.IsNullOrWhiteSpace(FirstMessage))
+                switch (severity)
                 {
-                    switch (MessageSeverity)
-                    {
-                        case ErrorSeverity.Warning:
-                            return "warning";
-                        case ErrorSeverity.Hint:
-                            return "hint";
-                        default:
-                            return "error";
-                    }
+                    case ErrorSeverity.Warning:
+                        return "warning";
+                    case ErrorSeverity.Hint:
+                        return "hint";
+                    default:
+                        return "error";
                 }
-
-                if (MessageCount <= 1)
-                {
-                    return FirstMessage;
-                }
-
-                return FirstMessage + " (+" + (MessageCount - 1) + ")";
             }
         }
 
@@ -819,7 +1773,6 @@ namespace Err_Lens
     internal sealed class ErrLensLineTransformSource : ILineTransformSource, IDisposable
     {
         private static readonly LineTransform DefaultTransform = new LineTransform(0.0, 0.0, 1.0);
-        private static readonly LineTransform ExpandedTransform = new LineTransform(0.0, ErrLensViewState.MessageRowHeight, 1.0);
 
         private readonly IWpfTextView _view;
         private readonly ErrLensViewState _viewState;
@@ -840,9 +1793,10 @@ namespace Err_Lens
             }
 
             int lineNumber = line.Start.GetContainingLine().LineNumber;
-            if (_viewState.ShouldRenderMessageBelow(line.Start.Snapshot, lineNumber))
+            double messageBottomSpace = _viewState.GetMessageBottomSpace(line.Start.Snapshot, lineNumber);
+            if (messageBottomSpace > 0.01)
             {
-                return ExpandedTransform;
+                return new LineTransform(0.0, messageBottomSpace, 1.0);
             }
 
             return DefaultTransform;
@@ -861,40 +1815,121 @@ namespace Err_Lens
 
     internal sealed class ErrLensViewState
     {
-        public const double MessageRowHeight = 20.0;
+        public const double MinimumMessageRowHeight = 16.0;
 
         private readonly object _gate = new object();
 
-        private HashSet<int> _linesWithExtraMessageRow = new HashSet<int>();
+        private Dictionary<int, double> _lineBottomSpaces = new Dictionary<int, double>();
+        private HashSet<string> _expandableMessageKeys = new HashSet<string>(StringComparer.Ordinal);
+        private HashSet<string> _expandedMessageKeys = new HashSet<string>(StringComparer.Ordinal);
 
-        public bool UpdateMessageRowLines(ITextSnapshot snapshot, HashSet<int> linesWithExtraMessageRow)
+        public bool UpdateMessageLayouts(ITextSnapshot snapshot, Dictionary<int, double> lineBottomSpaces, HashSet<string> expandableMessageKeys)
         {
             if (snapshot == null)
             {
                 return false;
             }
 
-            bool changed;
+            if (lineBottomSpaces == null)
+            {
+                lineBottomSpaces = new Dictionary<int, double>();
+            }
+
+            if (expandableMessageKeys == null)
+            {
+                expandableMessageKeys = new HashSet<string>(StringComparer.Ordinal);
+            }
+
             lock (_gate)
             {
-                changed = !_linesWithExtraMessageRow.SetEquals(linesWithExtraMessageRow);
-                if (!changed)
+                bool bottomSpacesChanged = !AreBottomSpaceMapsEqual(_lineBottomSpaces, lineBottomSpaces);
+                bool expandableKeysChanged = !_expandableMessageKeys.SetEquals(expandableMessageKeys);
+                if (expandableKeysChanged)
+                {
+                    _expandableMessageKeys = new HashSet<string>(expandableMessageKeys, StringComparer.Ordinal);
+                    _expandedMessageKeys.IntersectWith(_expandableMessageKeys);
+                }
+
+                if (!bottomSpacesChanged)
                 {
                     return false;
                 }
 
-                _linesWithExtraMessageRow = new HashSet<int>(linesWithExtraMessageRow);
+                _lineBottomSpaces = new Dictionary<int, double>(lineBottomSpaces);
             }
 
             return true;
         }
 
-        public bool ShouldRenderMessageBelow(ITextSnapshot snapshot, int lineNumber)
+        public bool IsMessageExpanded(string expansionKey)
         {
             lock (_gate)
             {
-                return _linesWithExtraMessageRow.Contains(lineNumber);
+                return !string.IsNullOrWhiteSpace(expansionKey) && _expandedMessageKeys.Contains(expansionKey);
             }
+        }
+
+        public bool ToggleMessageExpanded(string expansionKey)
+        {
+            lock (_gate)
+            {
+                if (string.IsNullOrWhiteSpace(expansionKey) || !_expandableMessageKeys.Contains(expansionKey))
+                {
+                    return false;
+                }
+
+                if (_expandedMessageKeys.Contains(expansionKey))
+                {
+                    _expandedMessageKeys.Remove(expansionKey);
+                }
+                else
+                {
+                    _expandedMessageKeys.Add(expansionKey);
+                }
+
+                return true;
+            }
+        }
+
+        public bool ShouldRenderMessageBelow(ITextSnapshot snapshot, int lineNumber)
+        {
+            return GetMessageBottomSpace(snapshot, lineNumber) > 0.01;
+        }
+
+        public double GetMessageBottomSpace(ITextSnapshot snapshot, int lineNumber)
+        {
+            lock (_gate)
+            {
+                return _lineBottomSpaces.TryGetValue(lineNumber, out double value) ? value : 0.0;
+            }
+        }
+
+        private static bool AreBottomSpaceMapsEqual(Dictionary<int, double> left, Dictionary<int, double> right)
+        {
+            if (left == right)
+            {
+                return true;
+            }
+
+            if (left == null || right == null || left.Count != right.Count)
+            {
+                return false;
+            }
+
+            foreach (KeyValuePair<int, double> pair in left)
+            {
+                if (!right.TryGetValue(pair.Key, out double rightValue) || !AreClose(pair.Value, rightValue))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool AreClose(double left, double right)
+        {
+            return Math.Abs(left - right) < 0.1;
         }
     }
 }
