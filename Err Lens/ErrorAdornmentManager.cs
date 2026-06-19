@@ -1034,6 +1034,9 @@ namespace Err_Lens
 
         private static bool ShouldRenderSeverity(ErrorSeverity severity, ErrLensColorPalette options)
         {
+            // Inputs: normalized diagnostic severity plus the current options snapshot.
+            // Processing: each severity is checked against its matching options check box.
+            // Return behavior: true keeps the diagnostic visible; false removes its line and badge adornments.
             switch (severity)
             {
                 case ErrorSeverity.Warning:
@@ -1041,7 +1044,7 @@ namespace Err_Lens
                 case ErrorSeverity.Hint:
                     return options == null || options.ShowHints;
                 default:
-                    return true;
+                    return options == null || options.ShowErrors;
             }
         }
 

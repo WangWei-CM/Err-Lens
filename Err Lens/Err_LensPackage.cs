@@ -111,6 +111,16 @@ namespace Err_Lens
         [DefaultValue("#008AE0")]
         public string HintColor { get; set; } = "#008AE0";
 
+        // Inputs: persisted Visual Studio option values for each diagnostic severity.
+        // Processing: DialogPage renders bool properties as check boxes automatically, so each
+        // property maps directly to a visibility toggle in Tools > Options.
+        // Return behavior: properties return the stored setting value; no method return is used.
+        [LocalizedCategory("Visibility", "可见性")]
+        [LocalizedDisplayName("Show Hints", "显示提示")]
+        [LocalizedDescription("Show hint/suggestion highlights and messages.", "是否显示提示/建议高亮与消息。")]
+        [DefaultValue(true)]
+        public bool ShowHints { get; set; } = true;
+
         [LocalizedCategory("Visibility", "可见性")]
         [LocalizedDisplayName("Show Warnings", "显示警告")]
         [LocalizedDescription("Show warning highlights and messages.", "是否显示警告高亮与消息。")]
@@ -118,10 +128,10 @@ namespace Err_Lens
         public bool ShowWarnings { get; set; } = true;
 
         [LocalizedCategory("Visibility", "可见性")]
-        [LocalizedDisplayName("Show Hints", "显示提示")]
-        [LocalizedDescription("Show hint/suggestion highlights and messages.", "是否显示提示/建议高亮与消息。")]
+        [LocalizedDisplayName("Show Errors", "显示错误")]
+        [LocalizedDescription("Show error highlights and messages.", "是否显示错误高亮与消息。")]
         [DefaultValue(true)]
-        public bool ShowHints { get; set; } = true;
+        public bool ShowErrors { get; set; } = true;
 
         [LocalizedCategory("Appearance", "外观")]
         [LocalizedDisplayName("Use Gradient Background", "使用渐变背景")]
@@ -242,10 +252,14 @@ namespace Err_Lens
 
     internal sealed class ErrLensColorPalette
     {
+        // Inputs: built-in colors and visibility flags used before user settings are loaded.
+        // Processing: default values are copied into immutable palette instances for render-time reads.
+        // Return behavior: exposes a reusable default palette object.
         public static readonly ErrLensColorPalette Default = new ErrLensColorPalette(
             Color.FromArgb(0xFF, 0xFF, 0x38, 0x38),
             Color.FromArgb(0xFF, 0xDB, 0x8B, 0x00),
             Color.FromArgb(0xFF, 0x00, 0x8A, 0xE0),
+            true,
             true,
             true,
             true,
@@ -259,12 +273,16 @@ namespace Err_Lens
             "Consolas",
             11d);
 
+        // Inputs: validated color, visibility, layout, and font settings from the options page.
+        // Processing: stores values in immutable properties so editor rendering can read a stable snapshot.
+        // Return behavior: constructors do not return a value; the initialized palette instance is the result.
         public ErrLensColorPalette(
             Color errorColor,
             Color warningColor,
             Color hintColor,
-            bool showWarnings,
             bool showHints,
+            bool showWarnings,
+            bool showErrors,
             bool useGradientBackground,
             byte lineGradientLeftAlpha,
             byte lineGradientRightAlpha,
@@ -279,8 +297,9 @@ namespace Err_Lens
             ErrorColor = errorColor;
             WarningColor = warningColor;
             HintColor = hintColor;
-            ShowWarnings = showWarnings;
             ShowHints = showHints;
+            ShowWarnings = showWarnings;
+            ShowErrors = showErrors;
             UseGradientBackground = useGradientBackground;
             LineGradientLeftAlpha = lineGradientLeftAlpha;
             LineGradientRightAlpha = lineGradientRightAlpha;
@@ -301,9 +320,11 @@ namespace Err_Lens
 
         public Color MessageTextColor { get; } = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
 
+        public bool ShowHints { get; }
+
         public bool ShowWarnings { get; }
 
-        public bool ShowHints { get; }
+        public bool ShowErrors { get; }
 
         public bool UseGradientBackground { get; }
 
@@ -331,8 +352,9 @@ namespace Err_Lens
                 ParseColor(page.ErrorColor, Default.ErrorColor),
                 ParseColor(page.WarningColor, Default.WarningColor),
                 ParseColor(page.HintColor, Default.HintColor),
-                page.ShowWarnings,
                 page.ShowHints,
+                page.ShowWarnings,
+                page.ShowErrors,
                 page.UseGradientBackground,
                 ParseAlpha(page.LineGradientLeftAlpha, Default.LineGradientLeftAlpha),
                 ParseAlpha(page.LineGradientRightAlpha, Default.LineGradientRightAlpha),
