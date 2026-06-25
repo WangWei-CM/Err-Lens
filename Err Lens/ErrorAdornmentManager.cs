@@ -82,9 +82,10 @@ namespace Err_Lens
         private const double DefaultMessageFontSize = 11.0;
         private const int DetailSearchMessageMaxLength = 180;
         private const string LearnSearchUriPrefix = "https://learn.microsoft.com/search/?terms=";
-        private static readonly bool EnableErrorListDiagnostics = false;
+        private static readonly bool EnableErrorListDiagnostics = true;
         private const int ErrorListRefreshIntervalMilliseconds = 1500;
         private const int MaxErrorListItemsPerRefresh = 5000;
+        private const string ActivityLogSource = "Err Lens";
 
         private readonly IWpfTextView _view;
         private readonly ITagAggregator<IErrorTag> _errorTagAggregator;
@@ -102,6 +103,7 @@ namespace Err_Lens
 
         private bool _isClosed;
         private bool _redrawPending;
+        private bool _loggedErrorTableSubscriptionState;
         private int _paletteVersion = -1;
         private RenderPalette _palette;
         private int _lineOverlapCacheLineCount = -1;
@@ -126,7 +128,9 @@ namespace Err_Lens
 
             if (EnableErrorListDiagnostics)
             {
-                SubscribeToErrorTableSources();
+#pragma warning disable VSTHRD001, VSTHRD110
+                _view.VisualElement.Dispatcher.BeginInvoke(new Action(SubscribeToErrorTableSources), DispatcherPriority.ApplicationIdle);
+#pragma warning restore VSTHRD001, VSTHRD110
             }
 
             if (EnableErrorListDiagnostics)
@@ -615,7 +619,15 @@ namespace Err_Lens
 
             if (EnableErrorListDiagnostics)
             {
-                AddErrorListDiagnostics(diagnosticsByLine, snapshot, visibleSpans, options);
+                try
+                {
+                    AddErrorListDiagnostics(diagnosticsByLine, snapshot, visibleSpans, options);
+                }
+                catch
+                {
+                    // Error List integration is optional. If a provider returns unexpected table data,
+                    // keep the original editor IErrorTag diagnostics working instead of failing redraw.
+                }
             }
 
             return diagnosticsByLine;
@@ -715,6 +727,7 @@ namespace Err_Lens
             int firstVisibleLine = visibleSpans[0].Start.GetContainingLine().LineNumber;
             int lastVisibleLine = visibleSpans[visibleSpans.Count - 1].End.GetContainingLine().LineNumber;
             int inspectedCount = 0;
+            int matchedCount = 0;
 
             foreach (ITableEntriesSnapshot snapshot in snapshots)
             {
@@ -737,7 +750,13 @@ namespace Err_Lens
                     }
 
                     AddSingleLineDiagnostic(diagnosticsByLine, diagnostic.LineNumber, diagnostic.Severity, diagnostic.Message);
+                    matchedCount++;
                 }
+            }
+
+            if (matchedCount > 0)
+            {
+                LogActivity("Matched " + matchedCount + " Error List backend diagnostics for " + currentDocumentPath + ".");
             }
 
             return true;
@@ -842,10 +861,17 @@ namespace Err_Lens
                         _errorTableSubscriptions[source] = subscription;
                     }
                 }
+
+                if (!_loggedErrorTableSubscriptionState)
+                {
+                    _loggedErrorTableSubscriptionState = true;
+                    LogActivity("Subscribed to " + _errorTableSubscriptions.Count + " Error List sources.");
+                }
             }
-            catch
+            catch (Exception ex)
             {
                 // Error List table subscription is best-effort; editor tag diagnostics still work.
+                LogActivity("Error List table subscription failed: " + ex.Message);
             }
         }
 
@@ -1011,12 +1037,7 @@ namespace Err_Lens
                     return false;
                 }
 
-                if (!TryGetTableLineNumber(snapshot, index, out int lineNumber))
-                {
-                    return false;
-                }
-
-                if (lineNumber < firstVisibleLine || lineNumber > lastVisibleLine)
+                if (!TryGetTableLineNumber(snapshot, index, firstVisibleLine, lastVisibleLine, out int lineNumber))
                 {
                     return false;
                 }
@@ -1079,12 +1100,7 @@ namespace Err_Lens
                 return false;
             }
 
-            if (!TryGetTableLineNumber(snapshot, index, out int lineNumber))
-            {
-                return false;
-            }
-
-            if (lineNumber < firstVisibleLine || lineNumber > lastVisibleLine)
+            if (!TryGetTableLineNumber(snapshot, index, firstVisibleLine, lastVisibleLine, out int lineNumber))
             {
                 return false;
             }
@@ -1303,11 +1319,12 @@ namespace Err_Lens
             return ErrorSeverity.Error;
         }
 
-        private static bool TryGetTableLineNumber(ITableEntriesSnapshot snapshot, int index, out int lineNumber)
+        private static bool TryGetTableLineNumber(ITableEntriesSnapshot snapshot, int index, int firstVisibleLine, int lastVisibleLine, out int lineNumber)
         {
             // Inputs: Error List table snapshot and row index.
-            // Processing: reads the Line column and normalizes Visual Studio table's one-based display line
-            // to the editor's zero-based line number.
+            // Processing: reads the Line column. Different Error List providers have historically reported
+            // either zero-based model lines or one-based display lines, so prefer the interpretation that
+            // falls inside the current visible editor range.
             // Return behavior: true with a zero-based line number when available; otherwise false.
             lineNumber = -1;
             if (!TryGetTableValue(snapshot, index, StandardTableColumnDefinitions.Line, out object lineValue))
@@ -1320,8 +1337,20 @@ namespace Err_Lens
                 return false;
             }
 
-            lineNumber = rawLine - 1;
-            return true;
+            if (rawLine >= firstVisibleLine && rawLine <= lastVisibleLine)
+            {
+                lineNumber = rawLine;
+                return true;
+            }
+
+            int oneBasedConvertedLine = rawLine - 1;
+            if (oneBasedConvertedLine >= firstVisibleLine && oneBasedConvertedLine <= lastVisibleLine)
+            {
+                lineNumber = oneBasedConvertedLine;
+                return true;
+            }
+
+            return false;
         }
 
         private static bool TryGetTableDocumentPath(ITableEntriesSnapshot snapshot, int index, out string documentPath)
@@ -1409,6 +1438,27 @@ namespace Err_Lens
             }
 
             return int.TryParse(Convert.ToString(value), out result);
+        }
+
+        private static void LogActivity(string message)
+        {
+            // Inputs: diagnostic message intended for Visual Studio's ActivityLog.
+            // Processing: writes a best-effort informational entry without affecting editor rendering.
+            // Return behavior: no value is returned.
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return;
+            }
+
+            try
+            {
+                IVsActivityLog log = ServiceProvider.GlobalProvider.GetService(typeof(SVsActivityLog)) as IVsActivityLog;
+                log?.LogEntry((uint)__ACTIVITYLOG_ENTRYTYPE.ALE_INFORMATION, ActivityLogSource, message);
+            }
+            catch
+            {
+                // Logging must never interfere with diagnostics rendering.
+            }
         }
 
         private static bool ShouldRenderErrorListSeverity(ErrorSeverity severity, ErrorListVisibility visibility)
