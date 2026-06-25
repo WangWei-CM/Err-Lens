@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel.Composition;
@@ -9,6 +9,11 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
+using Microsoft.VisualStudio;
+using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell.Interop;
+using Microsoft.VisualStudio.Shell.TableControl;
+using Microsoft.VisualStudio.Shell.TableManager;
 using Microsoft.VisualStudio.Text;
 using Microsoft.VisualStudio.Text.Adornments;
 using Microsoft.VisualStudio.Text.Editor;
@@ -26,12 +31,28 @@ namespace Err_Lens
         [Import]
         internal IViewTagAggregatorFactoryService TagAggregatorFactory = null;
 
+        [Import(AllowDefault = true)]
+        internal ITableManagerProvider TableManagerProvider = null;
+
         public void TextViewCreated(IWpfTextView textView)
         {
             ErrLensViewState viewState = textView.Properties.GetOrCreateSingletonProperty(() => new ErrLensViewState());
 
-            textView.Properties.GetOrCreateSingletonProperty(
-                () => new ErrorAdornmentController(textView, TagAggregatorFactory.CreateTagAggregator<IErrorTag>(textView), viewState));
+            try
+            {
+                textView.Properties.GetOrCreateSingletonProperty(
+                    () => new ErrorAdornmentController(textView, TagAggregatorFactory.CreateTagAggregator<IErrorTag>(textView), viewState, TableManagerProvider));
+            }
+            catch
+            {
+                // Inputs: the optional Error List integration can fail on VS installations where the table
+                // manager export is unavailable or still loading.
+                // Processing: retry with a null table manager so the original editor IErrorTag path still
+                // creates adornments for IntelliSense diagnostics.
+                // Return behavior: no value is returned; failure of the optional path must not disable Err Lens.
+                textView.Properties.GetOrCreateSingletonProperty(
+                    () => new ErrorAdornmentController(textView, TagAggregatorFactory.CreateTagAggregator<IErrorTag>(textView), viewState, null));
+            }
         }
     }
 
@@ -61,13 +82,23 @@ namespace Err_Lens
         private const double DefaultMessageFontSize = 11.0;
         private const int DetailSearchMessageMaxLength = 180;
         private const string LearnSearchUriPrefix = "https://learn.microsoft.com/search/?terms=";
+        private static readonly bool EnableErrorListDiagnostics = false;
+        private const int ErrorListRefreshIntervalMilliseconds = 1500;
+        private const int MaxErrorListItemsPerRefresh = 5000;
 
         private readonly IWpfTextView _view;
         private readonly ITagAggregator<IErrorTag> _errorTagAggregator;
         private readonly IAdornmentLayer _lineLayer;
         private readonly IAdornmentLayer _messageLayer;
         private readonly ErrLensViewState _viewState;
+        private readonly ITableManagerProvider _tableManagerProvider;
+        private readonly ErrorTableDataSink _errorTableSink;
+        private readonly object _errorTableGate = new object();
+        private readonly Dictionary<ITableDataSource, IDisposable> _errorTableSubscriptions = new Dictionary<ITableDataSource, IDisposable>();
         private readonly Dictionary<int, LineOverlapCacheEntry> _lineOverlapCache = new Dictionary<int, LineOverlapCacheEntry>();
+        private readonly DispatcherTimer _errorListRefreshTimer;
+        private ITableManager _errorTableManager;
+        private bool _errorTableSourcesEventSubscribed;
 
         private bool _isClosed;
         private bool _redrawPending;
@@ -78,11 +109,13 @@ namespace Err_Lens
         private double _lineOverlapCacheViewportWidth = double.NaN;
         private double _lineOverlapCacheZoomLevel = double.NaN;
 
-        public ErrorAdornmentController(IWpfTextView view, ITagAggregator<IErrorTag> errorTagAggregator, ErrLensViewState viewState)
+        public ErrorAdornmentController(IWpfTextView view, ITagAggregator<IErrorTag> errorTagAggregator, ErrLensViewState viewState, ITableManagerProvider tableManagerProvider)
         {
             _view = view;
             _errorTagAggregator = errorTagAggregator;
             _viewState = viewState;
+            _tableManagerProvider = tableManagerProvider;
+            _errorTableSink = new ErrorTableDataSink(this);
             _lineLayer = _view.GetAdornmentLayer(ErrLensAdornmentLayers.ErrorLineLayer);
             _messageLayer = _view.GetAdornmentLayer(ErrLensAdornmentLayers.ErrorMessageLayer);
 
@@ -90,6 +123,21 @@ namespace Err_Lens
             _view.Closed += OnViewClosed;
             _errorTagAggregator.TagsChanged += OnTagsChanged;
             ErrLensRuntimeOptions.OptionsChanged += OnOptionsChanged;
+
+            if (EnableErrorListDiagnostics)
+            {
+                SubscribeToErrorTableSources();
+            }
+
+            if (EnableErrorListDiagnostics)
+            {
+                _errorListRefreshTimer = new DispatcherTimer(DispatcherPriority.Background, _view.VisualElement.Dispatcher)
+                {
+                    Interval = TimeSpan.FromMilliseconds(ErrorListRefreshIntervalMilliseconds)
+                };
+                _errorListRefreshTimer.Tick += OnErrorListRefreshTimerTick;
+                _errorListRefreshTimer.Start();
+            }
 
             QueueRedraw();
         }
@@ -106,6 +154,12 @@ namespace Err_Lens
             _view.Closed -= OnViewClosed;
             _errorTagAggregator.TagsChanged -= OnTagsChanged;
             ErrLensRuntimeOptions.OptionsChanged -= OnOptionsChanged;
+            if (_errorListRefreshTimer != null)
+            {
+                _errorListRefreshTimer.Stop();
+                _errorListRefreshTimer.Tick -= OnErrorListRefreshTimerTick;
+            }
+            UnsubscribeFromErrorTableSources();
             _errorTagAggregator.Dispose();
         }
 
@@ -142,6 +196,49 @@ namespace Err_Lens
             _paletteVersion = -1;
             InvalidateLineOverlapCache();
             QueueRedraw();
+        }
+
+        private void OnErrorListRefreshTimerTick(object sender, EventArgs e)
+        {
+            // Inputs: periodic UI-thread timer ticks while the editor view is alive.
+            // Processing: build diagnostics usually update the Error List without raising editor
+            // tag events, so poll lightly and reuse the normal redraw coalescing path.
+            // Return behavior: no value is returned; visible adornments refresh asynchronously.
+            SubscribeToErrorTableSources();
+            QueueRedraw();
+        }
+
+        private void OnErrorTableSourcesChanged(object sender, EventArgs e)
+        {
+            // Inputs: Error List table manager source changes.
+            // Processing: resubscribes to any newly added build/IntelliSense data sources and schedules a
+            // redraw because new diagnostics may be available for the current document.
+            // Return behavior: no value is returned.
+            SubscribeToErrorTableSources();
+            QueueRedraw();
+        }
+
+        private void OnErrorTableDataChanged()
+        {
+            // Inputs: notifications from the Error List table data sink.
+            // Processing: marshal to the editor dispatcher when needed and use the normal coalesced redraw
+            // path so bursty build diagnostics do not trigger one render per Error List row.
+            // Return behavior: no value is returned.
+            if (_isClosed)
+            {
+                return;
+            }
+
+            Dispatcher dispatcher = _view.VisualElement.Dispatcher;
+            if (dispatcher == null || dispatcher.CheckAccess())
+            {
+                QueueRedraw();
+                return;
+            }
+
+#pragma warning disable VSTHRD001, VSTHRD110
+            dispatcher.BeginInvoke(new Action(QueueRedraw), DispatcherPriority.Background);
+#pragma warning restore VSTHRD001, VSTHRD110
         }
 
         private void QueueRedraw()
@@ -516,7 +613,913 @@ namespace Err_Lens
                 }
             }
 
+            if (EnableErrorListDiagnostics)
+            {
+                AddErrorListDiagnostics(diagnosticsByLine, snapshot, visibleSpans, options);
+            }
+
             return diagnosticsByLine;
+        }
+
+#pragma warning disable VSTHRD010
+        private void AddErrorListDiagnostics(
+            Dictionary<int, LineDiagnosticInfo> diagnosticsByLine,
+            ITextSnapshot snapshot,
+            NormalizedSnapshotSpanCollection visibleSpans,
+            ErrLensColorPalette options)
+        {
+            // Inputs: current visible editor snapshot plus diagnostics already collected from editor tags.
+            // Processing: enumerate Visual Studio Error List task items, keep items whose document matches
+            // the current text buffer file and whose task row falls inside the visible line range, then
+            // merge those build/code-sense tasks into the same per-line diagnostic map used by adornments.
+            // Return behavior: no value is returned; diagnosticsByLine is updated in place.
+            if (diagnosticsByLine == null || snapshot == null || visibleSpans == null || visibleSpans.Count == 0)
+            {
+                return;
+            }
+
+            string currentDocumentPath = GetCurrentDocumentPath(snapshot);
+            if (string.IsNullOrWhiteSpace(currentDocumentPath))
+            {
+                return;
+            }
+
+            ErrorListVisibility visibility = GetErrorListVisibility();
+            if (AddErrorTableSnapshotDiagnostics(diagnosticsByLine, currentDocumentPath, visibleSpans, options, visibility))
+            {
+                return;
+            }
+
+            if (AddErrorListTableDiagnostics(diagnosticsByLine, currentDocumentPath, visibleSpans, options, visibility))
+            {
+                return;
+            }
+
+            IVsTaskList taskList = GetTaskList();
+            if (taskList == null)
+            {
+                return;
+            }
+
+            if (ErrorHandler.Failed(taskList.EnumTaskItems(out IVsEnumTaskItems enumerator)) || enumerator == null)
+            {
+                return;
+            }
+
+            int firstVisibleLine = visibleSpans[0].Start.GetContainingLine().LineNumber;
+            int lastVisibleLine = visibleSpans[visibleSpans.Count - 1].End.GetContainingLine().LineNumber;
+            var fetched = new uint[1];
+            var items = new IVsTaskItem[1];
+            int inspectedCount = 0;
+
+            while (inspectedCount < MaxErrorListItemsPerRefresh &&
+                ErrorHandler.Succeeded(enumerator.Next(1, items, fetched)) &&
+                fetched[0] == 1)
+            {
+                inspectedCount++;
+                IVsTaskItem item = items[0];
+                items[0] = null;
+                if (item == null)
+                {
+                    continue;
+                }
+
+                if (!TryReadErrorListDiagnostic(item, currentDocumentPath, firstVisibleLine, lastVisibleLine, options, visibility, out ErrorListDiagnostic diagnostic))
+                {
+                    continue;
+                }
+
+                AddSingleLineDiagnostic(diagnosticsByLine, diagnostic.LineNumber, diagnostic.Severity, diagnostic.Message);
+            }
+        }
+
+        private bool AddErrorTableSnapshotDiagnostics(
+            Dictionary<int, LineDiagnosticInfo> diagnosticsByLine,
+            string currentDocumentPath,
+            NormalizedSnapshotSpanCollection visibleSpans,
+            ErrLensColorPalette options,
+            ErrorListVisibility visibility)
+        {
+            // Inputs: current diagnostic map, current document path, visible spans, options, and Error List
+            // visibility flags.
+            // Processing: enumerates cached backend ErrorsTable snapshots collected through ITableDataSink,
+            // independent of whether the Error List tool window has been opened.
+            // Return behavior: true when backend snapshots were available and enumerated; false allows other
+            // Error List readers to run.
+            List<ITableEntriesSnapshot> snapshots = GetErrorTableSnapshots();
+            if (snapshots.Count == 0)
+            {
+                return false;
+            }
+
+            int firstVisibleLine = visibleSpans[0].Start.GetContainingLine().LineNumber;
+            int lastVisibleLine = visibleSpans[visibleSpans.Count - 1].End.GetContainingLine().LineNumber;
+            int inspectedCount = 0;
+
+            foreach (ITableEntriesSnapshot snapshot in snapshots)
+            {
+                if (snapshot == null)
+                {
+                    continue;
+                }
+
+                for (int index = 0; index < snapshot.Count; index++)
+                {
+                    inspectedCount++;
+                    if (inspectedCount > MaxErrorListItemsPerRefresh)
+                    {
+                        return true;
+                    }
+
+                    if (!TryReadErrorListSnapshotDiagnostic(snapshot, index, currentDocumentPath, firstVisibleLine, lastVisibleLine, options, visibility, out ErrorListDiagnostic diagnostic))
+                    {
+                        continue;
+                    }
+
+                    AddSingleLineDiagnostic(diagnosticsByLine, diagnostic.LineNumber, diagnostic.Severity, diagnostic.Message);
+                }
+            }
+
+            return true;
+        }
+
+        private static bool AddErrorListTableDiagnostics(
+            Dictionary<int, LineDiagnosticInfo> diagnosticsByLine,
+            string currentDocumentPath,
+            NormalizedSnapshotSpanCollection visibleSpans,
+            ErrLensColorPalette options,
+            ErrorListVisibility visibility)
+        {
+            // Inputs: current diagnostic map, current document path, visible spans, Err Lens options, and
+            // Error List toolbar visibility.
+            // Processing: reads the modern Error List WPF table entries that Visual Studio 2022/2026 uses
+            // for build and IntelliSense diagnostics. Only visible table handles are considered, then each
+            // row is filtered by source, severity, document path, and visible editor line range.
+            // Return behavior: true means the modern table was available and enumerated; false lets callers
+            // fall back to the older IVsTaskList path.
+            IErrorList errorList = GetErrorList();
+            IWpfTableControl tableControl = errorList == null ? null : errorList.TableControl;
+            if (tableControl == null || tableControl.Entries == null)
+            {
+                return false;
+            }
+
+            int firstVisibleLine = visibleSpans[0].Start.GetContainingLine().LineNumber;
+            int lastVisibleLine = visibleSpans[visibleSpans.Count - 1].End.GetContainingLine().LineNumber;
+            int inspectedCount = 0;
+
+            foreach (ITableEntryHandle handle in tableControl.Entries)
+            {
+                if (handle == null)
+                {
+                    continue;
+                }
+
+                if (!handle.IsVisible)
+                {
+                    continue;
+                }
+
+                inspectedCount++;
+                if (inspectedCount > MaxErrorListItemsPerRefresh)
+                {
+                    break;
+                }
+
+                if (!TryReadErrorListTableDiagnostic(handle, currentDocumentPath, firstVisibleLine, lastVisibleLine, options, visibility, out ErrorListDiagnostic diagnostic))
+                {
+                    continue;
+                }
+
+                AddSingleLineDiagnostic(diagnosticsByLine, diagnostic.LineNumber, diagnostic.Severity, diagnostic.Message);
+            }
+
+            return true;
+        }
+
+        private void SubscribeToErrorTableSources()
+        {
+            // Inputs: no direct input; reads the imported Error List table manager provider.
+            // Processing: subscribes a lightweight sink to all current ErrorsTable data sources so build
+            // diagnostics are available even when the Error List tool window/table control is not open.
+            // Return behavior: no value is returned; subscriptions are stored for disposal.
+            if (_isClosed || _tableManagerProvider == null)
+            {
+                return;
+            }
+
+            try
+            {
+                ITableManager manager = _tableManagerProvider.GetTableManager(StandardTables.ErrorsTable);
+                if (manager == null)
+                {
+                    return;
+                }
+
+                if (!ReferenceEquals(_errorTableManager, manager))
+                {
+                    UnsubscribeFromErrorTableSources();
+                    _errorTableManager = manager;
+                    _errorTableSourcesEventSubscribed = false;
+                }
+
+                if (!_errorTableSourcesEventSubscribed)
+                {
+                    _errorTableManager.SourcesChanged += OnErrorTableSourcesChanged;
+                    _errorTableSourcesEventSubscribed = true;
+                }
+
+                foreach (ITableDataSource source in _errorTableManager.Sources)
+                {
+                    if (source == null || _errorTableSubscriptions.ContainsKey(source))
+                    {
+                        continue;
+                    }
+
+                    IDisposable subscription = source.Subscribe(_errorTableSink);
+                    if (subscription != null)
+                    {
+                        _errorTableSubscriptions[source] = subscription;
+                    }
+                }
+            }
+            catch
+            {
+                // Error List table subscription is best-effort; editor tag diagnostics still work.
+            }
+        }
+
+        private void UnsubscribeFromErrorTableSources()
+        {
+            // Inputs: active Error List table subscriptions owned by this controller.
+            // Processing: removes source-change event handlers and disposes all data-source subscriptions.
+            // Return behavior: no value is returned.
+            try
+            {
+                if (_errorTableManager != null && _errorTableSourcesEventSubscribed)
+                {
+                    _errorTableManager.SourcesChanged -= OnErrorTableSourcesChanged;
+                }
+            }
+            catch
+            {
+                // Continue disposing individual subscriptions below.
+            }
+
+            _errorTableSourcesEventSubscribed = false;
+            _errorTableManager = null;
+
+            foreach (IDisposable subscription in _errorTableSubscriptions.Values)
+            {
+                try
+                {
+                    subscription.Dispose();
+                }
+                catch
+                {
+                    // Ignore cleanup failures during editor shutdown.
+                }
+            }
+
+            _errorTableSubscriptions.Clear();
+            lock (_errorTableGate)
+            {
+                _errorTableSink.Clear();
+            }
+        }
+
+        private List<ITableEntriesSnapshot> GetErrorTableSnapshots()
+        {
+            // Inputs: cached Error List table data sink state.
+            // Processing: copies the latest backend snapshots under a short lock so rendering can enumerate
+            // them without holding the sink's mutation lock.
+            // Return behavior: returns a snapshot list that may be empty.
+            lock (_errorTableGate)
+            {
+                return _errorTableSink.GetSnapshots();
+            }
+        }
+
+        private static IVsTaskList GetTaskList()
+        {
+            // Inputs: no direct input; reads the active Visual Studio service provider.
+            // Processing: resolves SVsTaskList lazily. The package instance is preferred, but the global
+            // provider is used as a fallback because MEF editor components can be created before package
+            // initialization in some Visual Studio startup paths.
+            // Return behavior: returns IVsTaskList when available; otherwise returns null.
+            try
+            {
+                IServiceProvider serviceProvider = Err_LensPackage.Instance;
+                IVsTaskList taskList = serviceProvider == null
+                    ? null
+                    : serviceProvider.GetService(typeof(SVsTaskList)) as IVsTaskList;
+                if (taskList != null)
+                {
+                    return taskList;
+                }
+
+                return ServiceProvider.GlobalProvider.GetService(typeof(SVsTaskList)) as IVsTaskList;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static IErrorList GetErrorList()
+        {
+            // Inputs: no direct input; reads the global Visual Studio service provider.
+            // Processing: obtains the Error List service that exposes the active WPF table and filter state.
+            // Return behavior: returns IErrorList when available; otherwise null.
+            try
+            {
+                return ServiceProvider.GlobalProvider.GetService(typeof(IErrorList)) as IErrorList;
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
+        private static ErrorListVisibility GetErrorListVisibility()
+        {
+            // Inputs: no direct input; reads the active Error List tool-window state when available.
+            // Processing: mirrors the Error List toolbar filters for source kind and severity. If the
+            // service is unavailable, all values default to true so legacy behavior remains permissive.
+            // Return behavior: returns immutable visibility flags used to filter IVsTaskList rows.
+            try
+            {
+                IErrorList errorList = GetErrorList();
+                if (errorList == null)
+                {
+                    return ErrorListVisibility.All;
+                }
+
+                return new ErrorListVisibility(
+                    errorList.AreBuildErrorSourceEntriesShown,
+                    errorList.AreOtherErrorSourceEntriesShown,
+                    errorList.AreErrorsShown,
+                    errorList.AreWarningsShown,
+                    errorList.AreMessagesShown);
+            }
+            catch
+            {
+                return ErrorListVisibility.All;
+            }
+        }
+
+        private static bool TryReadErrorListTableDiagnostic(
+            ITableEntryHandle handle,
+            string currentDocumentPath,
+            int firstVisibleLine,
+            int lastVisibleLine,
+            ErrLensColorPalette options,
+            ErrorListVisibility visibility,
+            out ErrorListDiagnostic diagnostic)
+        {
+            // Inputs: one modern Error List table handle, current document path, visible line range, and
+            // both Error List and Err Lens visibility settings.
+            // Processing: reads the pinned table snapshot for stable column values, normalizes the row to a
+            // file path, zero-based line, severity, source, and display message, then applies all filters.
+            // Return behavior: true with a diagnostic when the row should render; otherwise false.
+            diagnostic = null;
+
+            if (handle == null || string.IsNullOrWhiteSpace(currentDocumentPath))
+            {
+                return false;
+            }
+
+            ITableEntriesSnapshot snapshot = null;
+            try
+            {
+                snapshot = handle.PinSnapshot();
+                if (snapshot == null || !handle.TryGetSnapshot(out snapshot, out int index))
+                {
+                    return false;
+                }
+
+                ErrorListSourceKind sourceKind = GetTableSourceKind(snapshot, index);
+                if (!ShouldRenderErrorListSource(sourceKind, visibility))
+                {
+                    return false;
+                }
+
+                if (!TryGetTableDocumentPath(snapshot, index, out string documentPath) ||
+                    string.IsNullOrWhiteSpace(documentPath) ||
+                    !IsSameDocumentPath(documentPath, currentDocumentPath))
+                {
+                    return false;
+                }
+
+                if (!TryGetTableLineNumber(snapshot, index, out int lineNumber))
+                {
+                    return false;
+                }
+
+                if (lineNumber < firstVisibleLine || lineNumber > lastVisibleLine)
+                {
+                    return false;
+                }
+
+                ErrorSeverity severity = GetTableSeverity(snapshot, index);
+                if (!ShouldRenderErrorListSeverity(severity, visibility) || !ShouldRenderSeverity(severity, options))
+                {
+                    return false;
+                }
+
+                string message = BuildTableDiagnosticMessage(snapshot, index);
+                diagnostic = new ErrorListDiagnostic(lineNumber, severity, message);
+                return true;
+            }
+            finally
+            {
+                try
+                {
+                    handle.UnpinSnapshot();
+                }
+                catch
+                {
+                    // Snapshot pin cleanup failure should not block editor rendering.
+                }
+            }
+        }
+
+        private static bool TryReadErrorListSnapshotDiagnostic(
+            ITableEntriesSnapshot snapshot,
+            int index,
+            string currentDocumentPath,
+            int firstVisibleLine,
+            int lastVisibleLine,
+            ErrLensColorPalette options,
+            ErrorListVisibility visibility,
+            out ErrorListDiagnostic diagnostic)
+        {
+            // Inputs: one backend Error List snapshot row, current document path, visible line range, and
+            // visibility settings.
+            // Processing: normalizes the row from table columns and applies the same filtering used for
+            // WPF Error List rows.
+            // Return behavior: true with a diagnostic when the row should render; otherwise false.
+            diagnostic = null;
+
+            if (snapshot == null || string.IsNullOrWhiteSpace(currentDocumentPath))
+            {
+                return false;
+            }
+
+            ErrorListSourceKind sourceKind = GetTableSourceKind(snapshot, index);
+            if (!ShouldRenderErrorListSource(sourceKind, visibility))
+            {
+                return false;
+            }
+
+            if (!TryGetTableDocumentPath(snapshot, index, out string documentPath) ||
+                string.IsNullOrWhiteSpace(documentPath) ||
+                !IsSameDocumentPath(documentPath, currentDocumentPath))
+            {
+                return false;
+            }
+
+            if (!TryGetTableLineNumber(snapshot, index, out int lineNumber))
+            {
+                return false;
+            }
+
+            if (lineNumber < firstVisibleLine || lineNumber > lastVisibleLine)
+            {
+                return false;
+            }
+
+            ErrorSeverity severity = GetTableSeverity(snapshot, index);
+            if (!ShouldRenderErrorListSeverity(severity, visibility) || !ShouldRenderSeverity(severity, options))
+            {
+                return false;
+            }
+
+            string message = BuildTableDiagnosticMessage(snapshot, index);
+            diagnostic = new ErrorListDiagnostic(lineNumber, severity, message);
+            return true;
+        }
+
+        private static bool TryReadErrorListDiagnostic(
+            IVsTaskItem item,
+            string currentDocumentPath,
+            int firstVisibleLine,
+            int lastVisibleLine,
+            ErrLensColorPalette options,
+            ErrorListVisibility visibility,
+            out ErrorListDiagnostic diagnostic)
+        {
+            // Inputs: one Error List task item, current file path, visible line range, and severity options.
+            // Processing: extracts document, zero-based task line, category, and message through COM-style IVsTaskItem APIs,
+            // rejects non-file/hidden/out-of-range rows, and maps VS categories to Err Lens severities.
+            // Return behavior: true with a populated diagnostic when the item should render; otherwise false.
+            diagnostic = null;
+
+            if (item == null || string.IsNullOrWhiteSpace(currentDocumentPath))
+            {
+                return false;
+            }
+
+            if (!ShouldRenderErrorListSource(item, visibility))
+            {
+                return false;
+            }
+
+            if (ErrorHandler.Failed(item.Document(out string documentPath)) || string.IsNullOrWhiteSpace(documentPath))
+            {
+                return false;
+            }
+
+            if (!IsSameDocumentPath(documentPath, currentDocumentPath))
+            {
+                return false;
+            }
+
+            if (ErrorHandler.Failed(item.Line(out int taskListLine)) || taskListLine < 0)
+            {
+                return false;
+            }
+
+            int lineNumber = taskListLine;
+            if (lineNumber < firstVisibleLine || lineNumber > lastVisibleLine)
+            {
+                return false;
+            }
+
+            ErrorSeverity severity = GetErrorListSeverity(item);
+            if (!ShouldRenderErrorListSeverity(severity, visibility))
+            {
+                return false;
+            }
+
+            if (!ShouldRenderSeverity(severity, options))
+            {
+                return false;
+            }
+
+            string message = string.Empty;
+            if (ErrorHandler.Succeeded(item.get_Text(out string text)))
+            {
+                message = NormalizeMessage(text);
+            }
+
+            diagnostic = new ErrorListDiagnostic(lineNumber, severity, message);
+            return true;
+        }
+
+        private static bool ShouldRenderErrorListSource(IVsTaskItem item, ErrorListVisibility visibility)
+        {
+            // Inputs: Error List task item and current Error List source-filter state.
+            // Processing: compares the item category against the Error List Build/Other toggles. Build and
+            // CodeSense categories are mapped to their matching toolbar filters; unknown categories are
+            // treated as Other, matching Visual Studio's non-build source bucket.
+            // Return behavior: true keeps the item eligible for rendering; false hides it.
+            if (item == null)
+            {
+                return false;
+            }
+
+            var categories = new[] { VSTASKCATEGORY.CAT_MISC };
+            if (ErrorHandler.Failed(item.Category(categories)))
+            {
+                return visibility.ShowOtherSourceEntries;
+            }
+
+            if (categories[0] == VSTASKCATEGORY.CAT_BUILDCOMPILE)
+            {
+                return visibility.ShowBuildSourceEntries;
+            }
+
+            if (categories[0] == VSTASKCATEGORY.CAT_CODESENSE)
+            {
+                return visibility.ShowOtherSourceEntries;
+            }
+
+            return visibility.ShowOtherSourceEntries;
+        }
+
+        private static bool ShouldRenderErrorListSource(ErrorListSourceKind sourceKind, ErrorListVisibility visibility)
+        {
+            // Inputs: normalized modern Error List source kind and current source-filter state.
+            // Processing: applies the Error List Build/Other toggles to table rows.
+            // Return behavior: true keeps the row eligible for rendering; false hides it.
+            if (sourceKind == ErrorListSourceKind.Build)
+            {
+                return visibility.ShowBuildSourceEntries;
+            }
+
+            return visibility.ShowOtherSourceEntries;
+        }
+
+        private static ErrorListSourceKind GetTableSourceKind(ITableEntriesSnapshot snapshot, int index)
+        {
+            // Inputs: Error List table snapshot and row index.
+            // Processing: reads the ErrorSource column, accepting enum, numeric, and localized string forms.
+            // Return behavior: returns Build when the row is a build diagnostic; otherwise Other.
+            if (TryGetTableValue(snapshot, index, StandardTableColumnDefinitions.ErrorSource, out object source))
+            {
+                if (source is ErrorSource errorSource)
+                {
+                    return errorSource == ErrorSource.Build ? ErrorListSourceKind.Build : ErrorListSourceKind.Other;
+                }
+
+                if (source is int intSource)
+                {
+                    return intSource == (int)ErrorSource.Build ? ErrorListSourceKind.Build : ErrorListSourceKind.Other;
+                }
+
+                if (source is uint uintSource)
+                {
+                    return uintSource == (uint)ErrorSource.Build ? ErrorListSourceKind.Build : ErrorListSourceKind.Other;
+                }
+
+                string sourceText = Convert.ToString(source);
+                if (!string.IsNullOrWhiteSpace(sourceText) &&
+                    sourceText.IndexOf("build", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    return ErrorListSourceKind.Build;
+                }
+            }
+
+            return ErrorListSourceKind.Other;
+        }
+
+        private static ErrorSeverity GetTableSeverity(ITableEntriesSnapshot snapshot, int index)
+        {
+            // Inputs: Error List table snapshot and row index.
+            // Processing: reads ErrorSeverity, accepting __VSERRORCATEGORY, numeric, and text forms.
+            // Return behavior: returns the normalized Err Lens severity.
+            if (TryGetTableValue(snapshot, index, StandardTableColumnDefinitions.ErrorSeverity, out object severity))
+            {
+                if (severity is __VSERRORCATEGORY category)
+                {
+                    return GetErrorCategorySeverity((uint)category);
+                }
+
+                if (severity is int intSeverity)
+                {
+                    return GetErrorCategorySeverity((uint)intSeverity);
+                }
+
+                if (severity is uint uintSeverity)
+                {
+                    return GetErrorCategorySeverity(uintSeverity);
+                }
+
+                string severityText = Convert.ToString(severity);
+                if (!string.IsNullOrWhiteSpace(severityText))
+                {
+                    if (severityText.IndexOf("warning", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return ErrorSeverity.Warning;
+                    }
+
+                    if (severityText.IndexOf("message", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        severityText.IndexOf("info", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        return ErrorSeverity.Hint;
+                    }
+                }
+            }
+
+            return ErrorSeverity.Error;
+        }
+
+        private static ErrorSeverity GetErrorCategorySeverity(uint category)
+        {
+            // Inputs: Visual Studio error category numeric value.
+            // Processing: maps EC_WARNING and EC_MESSAGE explicitly; every other value is treated as error.
+            // Return behavior: returns the normalized Err Lens severity.
+            if (category == (uint)__VSERRORCATEGORY.EC_WARNING)
+            {
+                return ErrorSeverity.Warning;
+            }
+
+            if (category == (uint)__VSERRORCATEGORY.EC_MESSAGE)
+            {
+                return ErrorSeverity.Hint;
+            }
+
+            return ErrorSeverity.Error;
+        }
+
+        private static bool TryGetTableLineNumber(ITableEntriesSnapshot snapshot, int index, out int lineNumber)
+        {
+            // Inputs: Error List table snapshot and row index.
+            // Processing: reads the Line column and normalizes Visual Studio table's one-based display line
+            // to the editor's zero-based line number.
+            // Return behavior: true with a zero-based line number when available; otherwise false.
+            lineNumber = -1;
+            if (!TryGetTableValue(snapshot, index, StandardTableColumnDefinitions.Line, out object lineValue))
+            {
+                return false;
+            }
+
+            if (!TryConvertToInt(lineValue, out int rawLine) || rawLine <= 0)
+            {
+                return false;
+            }
+
+            lineNumber = rawLine - 1;
+            return true;
+        }
+
+        private static bool TryGetTableDocumentPath(ITableEntriesSnapshot snapshot, int index, out string documentPath)
+        {
+            // Inputs: Error List table snapshot and row index.
+            // Processing: reads the modern full-path key first because DocumentName can be just a display
+            // filename in Error List rows. DisplayPath and DocumentName are retained as fallbacks for older
+            // or non-standard providers.
+            // Return behavior: true with non-empty path text when any known document column is available.
+            if (TryGetTableString(snapshot, index, StandardTableKeyNames.Path, out documentPath))
+            {
+                return true;
+            }
+
+            if (TryGetTableString(snapshot, index, StandardTableKeyNames.DisplayPath, out documentPath))
+            {
+                return true;
+            }
+
+            return TryGetTableString(snapshot, index, StandardTableColumnDefinitions.DocumentName, out documentPath);
+        }
+
+        private static string BuildTableDiagnosticMessage(ITableEntriesSnapshot snapshot, int index)
+        {
+            // Inputs: Error List table snapshot and row index.
+            // Processing: combines error code and text when both are available, mirroring the editor badge
+            // format used for tag-derived diagnostics.
+            // Return behavior: returns a normalized message string, or an empty string if columns are blank.
+            TryGetTableString(snapshot, index, StandardTableColumnDefinitions.ErrorCode, out string code);
+            TryGetTableString(snapshot, index, StandardTableColumnDefinitions.Text, out string text);
+            return NormalizeMessage(ComposeDiagnosticMessage(code, text));
+        }
+
+        private static bool TryGetTableString(ITableEntriesSnapshot snapshot, int index, string columnName, out string value)
+        {
+            // Inputs: table snapshot, row index, and column name.
+            // Processing: reads a column and converts non-null content to string.
+            // Return behavior: true when non-empty text is available; otherwise false.
+            value = string.Empty;
+            if (!TryGetTableValue(snapshot, index, columnName, out object rawValue) || rawValue == null)
+            {
+                return false;
+            }
+
+            value = NormalizeMessage(Convert.ToString(rawValue));
+            return !string.IsNullOrWhiteSpace(value);
+        }
+
+        private static bool TryGetTableValue(ITableEntriesSnapshot snapshot, int index, string columnName, out object value)
+        {
+            // Inputs: table snapshot, row index, and column name.
+            // Processing: guards snapshot bounds and delegates to ITableEntriesSnapshot.TryGetValue.
+            // Return behavior: true when the column exists and returned content; otherwise false.
+            value = null;
+            return snapshot != null &&
+                index >= 0 &&
+                index < snapshot.Count &&
+                !string.IsNullOrWhiteSpace(columnName) &&
+                snapshot.TryGetValue(index, columnName, out value) &&
+                value != null;
+        }
+
+        private static bool TryConvertToInt(object value, out int result)
+        {
+            // Inputs: table column value that may be numeric or text.
+            // Processing: converts common numeric representations without throwing.
+            // Return behavior: true when conversion succeeds; otherwise false.
+            result = 0;
+            if (value is int intValue)
+            {
+                result = intValue;
+                return true;
+            }
+
+            if (value is uint uintValue && uintValue <= int.MaxValue)
+            {
+                result = (int)uintValue;
+                return true;
+            }
+
+            if (value is long longValue && longValue >= int.MinValue && longValue <= int.MaxValue)
+            {
+                result = (int)longValue;
+                return true;
+            }
+
+            return int.TryParse(Convert.ToString(value), out result);
+        }
+
+        private static bool ShouldRenderErrorListSeverity(ErrorSeverity severity, ErrorListVisibility visibility)
+        {
+            // Inputs: normalized severity and current Error List severity-filter state.
+            // Processing: applies Error/Warning/Message toolbar toggles before Err Lens' own visibility
+            // options, so editor adornments follow what the Error List is currently allowed to show.
+            // Return behavior: true keeps the item eligible for rendering; false hides it.
+            switch (severity)
+            {
+                case ErrorSeverity.Warning:
+                    return visibility.ShowWarnings;
+                case ErrorSeverity.Hint:
+                    return visibility.ShowMessages;
+                default:
+                    return visibility.ShowErrors;
+            }
+        }
+
+        private static ErrorSeverity GetErrorListSeverity(IVsTaskItem item)
+        {
+            // Inputs: Error List task item, optionally implementing IVsErrorItem.
+            // Processing: prefers IVsErrorItem.GetCategory because C++ build diagnostics expose error vs
+            // warning there; falls back to task priority only for older/non-standard providers.
+            // Return behavior: returns the normalized Err Lens severity for rendering.
+            if (item is IVsErrorItem errorItem &&
+                ErrorHandler.Succeeded(errorItem.GetCategory(out uint category)))
+            {
+                if (category == (uint)__VSERRORCATEGORY.EC_WARNING)
+                {
+                    return ErrorSeverity.Warning;
+                }
+
+                if (category == (uint)__VSERRORCATEGORY.EC_MESSAGE)
+                {
+                    return ErrorSeverity.Hint;
+                }
+
+                return ErrorSeverity.Error;
+            }
+
+            var priorities = new[] { VSTASKPRIORITY.TP_NORMAL };
+            if (ErrorHandler.Succeeded(item.get_Priority(priorities)) &&
+                priorities[0] == VSTASKPRIORITY.TP_LOW)
+            {
+                return ErrorSeverity.Hint;
+            }
+
+            return ErrorSeverity.Warning;
+        }
+#pragma warning restore VSTHRD010
+
+        private static string GetCurrentDocumentPath(ITextSnapshot snapshot)
+        {
+            // Inputs: current text snapshot.
+            // Processing: asks the backing text buffer for ITextDocument, which exposes the physical file
+            // path for normal code documents opened from projects or disk.
+            // Return behavior: returns the file path when available; otherwise an empty string.
+            if (snapshot == null || snapshot.TextBuffer == null)
+            {
+                return string.Empty;
+            }
+
+            if (snapshot.TextBuffer.Properties.TryGetProperty(typeof(ITextDocument), out ITextDocument document) &&
+                document != null)
+            {
+                return document.FilePath ?? string.Empty;
+            }
+
+            return string.Empty;
+        }
+
+        private static bool IsSameDocumentPath(string left, string right)
+        {
+            // Inputs: two file paths that may differ by slash style, case, or relative/absolute form.
+            // Processing: normalizes through Path.GetFullPath when possible and compares with Windows
+            // case-insensitive path semantics.
+            // Return behavior: true means both strings point at the same document path.
+            string normalizedLeft = NormalizeDocumentPath(left);
+            string normalizedRight = NormalizeDocumentPath(right);
+            return !string.IsNullOrWhiteSpace(normalizedLeft) &&
+                !string.IsNullOrWhiteSpace(normalizedRight) &&
+                string.Equals(normalizedLeft, normalizedRight, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string NormalizeDocumentPath(string path)
+        {
+            // Inputs: path-like text from either the editor buffer or Error List.
+            // Processing: trims quotes, converts file URIs when needed, and resolves a full path; failures
+            // fall back to slash-normalized text.
+            // Return behavior: returns normalized text, or an empty string when input is blank.
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                return string.Empty;
+            }
+
+            string normalized = path.Trim().Trim('"');
+            if (Uri.TryCreate(normalized, UriKind.Absolute, out Uri uri) && uri.IsFile)
+            {
+                normalized = uri.LocalPath;
+            }
+
+            normalized = normalized.Replace('/', '\\');
+            try
+            {
+                return System.IO.Path.GetFullPath(normalized);
+            }
+            catch
+            {
+                return normalized;
+            }
         }
 
         private static void AddSpanLines(Dictionary<int, LineDiagnosticInfo> diagnosticsByLine, SnapshotSpan mappedSpan, ErrorSeverity severity, string message)
@@ -550,6 +1553,27 @@ namespace Err_Lens
                 info.AddDiagnostic(severity, message);
             }
         }
+
+        private static void AddSingleLineDiagnostic(Dictionary<int, LineDiagnosticInfo> diagnosticsByLine, int lineNumber, ErrorSeverity severity, string message)
+        {
+            // Inputs: target diagnostic dictionary, zero-based line number, severity, and message text.
+            // Processing: creates the per-line bucket when needed and appends the diagnostic with existing
+            // duplicate suppression.
+            // Return behavior: no value is returned; diagnosticsByLine is updated in place.
+            if (diagnosticsByLine == null || lineNumber < 0)
+            {
+                return;
+            }
+
+            if (!diagnosticsByLine.TryGetValue(lineNumber, out LineDiagnosticInfo info))
+            {
+                info = new LineDiagnosticInfo();
+                diagnosticsByLine[lineNumber] = info;
+            }
+
+            info.AddDiagnostic(severity, message);
+        }
+
 
         private void EnsurePalette(ErrLensColorPalette options)
         {
@@ -1657,6 +2681,340 @@ namespace Err_Lens
             public bool Overlaps { get; }
         }
 
+        private sealed class ErrorListDiagnostic
+        {
+            // Inputs: zero-based editor line number, normalized severity, and Error List message text.
+            // Processing: stores the data extracted from an IVsTaskItem in a small immutable transfer object
+            // so COM interop details stay outside the rendering pipeline.
+            // Return behavior: constructors do not return a value; properties expose captured values.
+            public ErrorListDiagnostic(int lineNumber, ErrorSeverity severity, string message)
+            {
+                LineNumber = lineNumber;
+                Severity = severity;
+                Message = message ?? string.Empty;
+            }
+
+            public int LineNumber { get; }
+
+            public ErrorSeverity Severity { get; }
+
+            public string Message { get; }
+        }
+
+        private sealed class ErrorListVisibility
+        {
+            // Inputs: Error List toolbar source and severity visibility flags.
+            // Processing: stores a stable snapshot so a single redraw uses consistent filtering decisions
+            // while enumerating IVsTaskList rows.
+            // Return behavior: constructors do not return a value; properties expose captured flags.
+            public static readonly ErrorListVisibility All = new ErrorListVisibility(true, true, true, true, true);
+
+            public ErrorListVisibility(
+                bool showBuildSourceEntries,
+                bool showOtherSourceEntries,
+                bool showErrors,
+                bool showWarnings,
+                bool showMessages)
+            {
+                ShowBuildSourceEntries = showBuildSourceEntries;
+                ShowOtherSourceEntries = showOtherSourceEntries;
+                ShowErrors = showErrors;
+                ShowWarnings = showWarnings;
+                ShowMessages = showMessages;
+            }
+
+            public bool ShowBuildSourceEntries { get; }
+
+            public bool ShowOtherSourceEntries { get; }
+
+            public bool ShowErrors { get; }
+
+            public bool ShowWarnings { get; }
+
+            public bool ShowMessages { get; }
+        }
+
+        private sealed class ErrorTableDataSink : ITableDataSink
+        {
+            private readonly ErrorAdornmentController _owner;
+            private readonly List<ITableEntry> _entries = new List<ITableEntry>();
+            private readonly List<ITableEntriesSnapshot> _snapshots = new List<ITableEntriesSnapshot>();
+            private readonly List<ITableEntriesSnapshotFactory> _factories = new List<ITableEntriesSnapshotFactory>();
+
+            // Inputs: owning controller.
+            // Processing: stores Error List backend data supplied by table data sources so the editor can
+            // render build diagnostics without requiring the Error List tool window to be open.
+            // Return behavior: constructors do not return a value.
+            public ErrorTableDataSink(ErrorAdornmentController owner)
+            {
+                _owner = owner;
+            }
+
+            public bool IsStable { get; set; } = true;
+
+            public void AddEntries(IReadOnlyList<ITableEntry> newEntries, bool removeAllEntries)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    if (removeAllEntries)
+                    {
+                        _entries.Clear();
+                    }
+
+                    if (newEntries != null)
+                    {
+                        _entries.AddRange(newEntries);
+                    }
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void RemoveEntries(IReadOnlyList<ITableEntry> oldEntries)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    RemoveAll(_entries, oldEntries);
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void ReplaceEntries(IReadOnlyList<ITableEntry> oldEntries, IReadOnlyList<ITableEntry> newEntries)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    RemoveAll(_entries, oldEntries);
+                    if (newEntries != null)
+                    {
+                        _entries.AddRange(newEntries);
+                    }
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void RemoveAllEntries()
+            {
+                lock (_owner._errorTableGate)
+                {
+                    _entries.Clear();
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void AddSnapshot(ITableEntriesSnapshot newSnapshot, bool removeAllSnapshots)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    if (removeAllSnapshots)
+                    {
+                        _snapshots.Clear();
+                    }
+
+                    if (newSnapshot != null)
+                    {
+                        _snapshots.Add(newSnapshot);
+                    }
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void RemoveSnapshot(ITableEntriesSnapshot oldSnapshot)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    _snapshots.Remove(oldSnapshot);
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void RemoveAllSnapshots()
+            {
+                lock (_owner._errorTableGate)
+                {
+                    _snapshots.Clear();
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void ReplaceSnapshot(ITableEntriesSnapshot oldSnapshot, ITableEntriesSnapshot newSnapshot)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    _snapshots.Remove(oldSnapshot);
+                    if (newSnapshot != null)
+                    {
+                        _snapshots.Add(newSnapshot);
+                    }
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void AddFactory(ITableEntriesSnapshotFactory newFactory, bool removeAllFactories)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    if (removeAllFactories)
+                    {
+                        _factories.Clear();
+                    }
+
+                    if (newFactory != null)
+                    {
+                        _factories.Add(newFactory);
+                    }
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void RemoveFactory(ITableEntriesSnapshotFactory oldFactory)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    _factories.Remove(oldFactory);
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void ReplaceFactory(ITableEntriesSnapshotFactory oldFactory, ITableEntriesSnapshotFactory newFactory)
+            {
+                lock (_owner._errorTableGate)
+                {
+                    _factories.Remove(oldFactory);
+                    if (newFactory != null)
+                    {
+                        _factories.Add(newFactory);
+                    }
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void FactorySnapshotChanged(ITableEntriesSnapshotFactory factory)
+            {
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public void RemoveAllFactories()
+            {
+                lock (_owner._errorTableGate)
+                {
+                    _factories.Clear();
+                }
+
+                _owner.OnErrorTableDataChanged();
+            }
+
+            public List<ITableEntriesSnapshot> GetSnapshots()
+            {
+                var result = new List<ITableEntriesSnapshot>();
+                result.AddRange(_snapshots);
+
+                foreach (ITableEntriesSnapshotFactory factory in _factories)
+                {
+                    if (factory == null)
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        ITableEntriesSnapshot snapshot = factory.GetCurrentSnapshot();
+                        if (snapshot != null)
+                        {
+                            result.Add(snapshot);
+                        }
+                    }
+                    catch
+                    {
+                        // Ignore stale factories; the next Error List update may provide a new snapshot.
+                    }
+                }
+
+                if (_entries.Count > 0)
+                {
+                    result.Add(new TableEntryListSnapshot(_entries.ToArray()));
+                }
+
+                return result;
+            }
+
+            public void Clear()
+            {
+                _entries.Clear();
+                _snapshots.Clear();
+                _factories.Clear();
+            }
+
+            private static void RemoveAll<T>(ICollection<T> target, IReadOnlyList<T> items)
+            {
+                if (target == null || items == null)
+                {
+                    return;
+                }
+
+                foreach (T item in items)
+                {
+                    target.Remove(item);
+                }
+            }
+        }
+
+        private sealed class TableEntryListSnapshot : ITableEntriesSnapshot
+        {
+            private readonly ITableEntry[] _entries;
+
+            // Inputs: immutable copy of table entries supplied directly to ITableDataSink.
+            // Processing: adapts entry lists to ITableEntriesSnapshot so the rendering code can use one
+            // column-reading path for snapshots, factories, and direct entries.
+            // Return behavior: constructors do not return a value.
+            public TableEntryListSnapshot(ITableEntry[] entries)
+            {
+                _entries = entries ?? new ITableEntry[0];
+            }
+
+            public int Count => _entries.Length;
+
+            public int VersionNumber => 0;
+
+            public void StartCaching()
+            {
+                // Direct entry arrays are already materialized; no caching work is required.
+            }
+
+            public void StopCaching()
+            {
+                // Direct entry arrays are already materialized; no caching cleanup is required.
+            }
+
+            public void Dispose()
+            {
+                // Direct entry arrays are owned by the data source; this adapter has no resources to free.
+            }
+
+            public bool TryGetValue(int index, string keyName, out object content)
+            {
+                content = null;
+                return index >= 0 &&
+                    index < _entries.Length &&
+                    _entries[index] != null &&
+                    _entries[index].TryGetValue(keyName, out content);
+            }
+
+            public int IndexOf(int currentIndex, ITableEntriesSnapshot newSnapshot)
+            {
+                return -1;
+            }
+        }
+
         private sealed class DiagnosticEntry
         {
             private const int CollapsedMessageLength = 120;
@@ -1770,6 +3128,12 @@ namespace Err_Lens
             Hint = 0,
             Warning = 1,
             Error = 2
+        }
+
+        private enum ErrorListSourceKind
+        {
+            Other = 0,
+            Build = 1
         }
     }
 
