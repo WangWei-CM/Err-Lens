@@ -3,8 +3,10 @@ using System.Collections;
 using System.Collections.Generic;
 using System.ComponentModel.Composition;
 using System.Diagnostics;
+using System.Text;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Shapes;
@@ -78,14 +80,22 @@ namespace Err_Lens
         private const double ExpandGlyphSize = 8.0;
         private const double ExpandGlyphHorizontalMargin = 4.0;
         private const double MinimumBadgeWidth = 120.0;
+        // Extra horizontal room added to the measured badge width. Guards against the sub-pixel gap
+        // between off-tree measurement and on-tree (pixel-snapped) rendering that would otherwise clip
+        // the last character with non-default fonts/sizes.
+        private const double BadgeTextWidthSlack = 2.0;
+        private const double IndicatorDotSize = 9.0;
+        private const double IndicatorDotRightMargin = 6.0;
         private const string DefaultMessageFontFamilyName = "Consolas";
         private const double DefaultMessageFontSize = 11.0;
         private const int DetailSearchMessageMaxLength = 180;
         private const string LearnSearchUriPrefix = "https://learn.microsoft.com/search/?terms=";
         private static readonly bool EnableErrorListDiagnostics = true;
+        private static readonly Brush IndicatorDotStrokeBrush = CreateIndicatorDotStrokeBrush();
         private const int ErrorListRefreshIntervalMilliseconds = 1500;
         private const int MaxErrorListItemsPerRefresh = 5000;
         private const string ActivityLogSource = "Err Lens";
+        private const string EmptyRenderSignature = "<empty>";
 
         private readonly IWpfTextView _view;
         private readonly ITagAggregator<IErrorTag> _errorTagAggregator;
@@ -106,6 +116,8 @@ namespace Err_Lens
         private bool _loggedErrorTableSubscriptionState;
         private int _paletteVersion = -1;
         private RenderPalette _palette;
+        private string _lastRenderSignature;
+        private System.Windows.Controls.Primitives.Popup _detailPopup;
         private int _lineOverlapCacheLineCount = -1;
         private double _lineOverlapCacheViewportLeft = double.NaN;
         private double _lineOverlapCacheViewportWidth = double.NaN;
@@ -125,6 +137,7 @@ namespace Err_Lens
             _view.Closed += OnViewClosed;
             _errorTagAggregator.TagsChanged += OnTagsChanged;
             ErrLensRuntimeOptions.OptionsChanged += OnOptionsChanged;
+            ErrLensRuntimeOptions.VisibilityChanged += OnVisibilityChanged;
 
             if (EnableErrorListDiagnostics)
             {
@@ -158,6 +171,7 @@ namespace Err_Lens
             _view.Closed -= OnViewClosed;
             _errorTagAggregator.TagsChanged -= OnTagsChanged;
             ErrLensRuntimeOptions.OptionsChanged -= OnOptionsChanged;
+            ErrLensRuntimeOptions.VisibilityChanged -= OnVisibilityChanged;
             if (_errorListRefreshTimer != null)
             {
                 _errorListRefreshTimer.Stop();
@@ -165,6 +179,12 @@ namespace Err_Lens
             }
             UnsubscribeFromErrorTableSources();
             _errorTagAggregator.Dispose();
+
+            if (_detailPopup != null)
+            {
+                _detailPopup.IsOpen = false;
+                _detailPopup = null;
+            }
         }
 
         private void OnViewClosed(object sender, EventArgs e)
@@ -199,6 +219,16 @@ namespace Err_Lens
         {
             _paletteVersion = -1;
             InvalidateLineOverlapCache();
+            QueueRedraw();
+        }
+
+        private void OnVisibilityChanged(object sender, EventArgs e)
+        {
+            // Inputs: the master show/hide toggle flipped by the configured hotkey.
+            // Processing: a fresh toggle starts from a clean slate, so any per-line reveals made by
+            // clicking indicator dots are discarded; then reuse the coalesced redraw path.
+            // Return behavior: no value is returned.
+            _viewState.ClearRevealedLines();
             QueueRedraw();
         }
 
@@ -270,18 +300,19 @@ namespace Err_Lens
 
         private void RedrawVisibleDiagnostics()
         {
-            _lineLayer.RemoveAllAdornments();
-            _messageLayer.RemoveAllAdornments();
-
             ITextViewLineCollection viewLines = _view.TextViewLines;
             if (viewLines == null || viewLines.Count == 0)
             {
+                ClearAllAdornments();
+                _lastRenderSignature = null;
                 return;
             }
 
             ITextSnapshot snapshot = _view.TextSnapshot;
             if (snapshot.Length == 0)
             {
+                ClearAllAdornments();
+                _lastRenderSignature = null;
                 _viewState.UpdateMessageLayouts(snapshot, new Dictionary<int, double>(), new HashSet<string>());
                 return;
             }
@@ -290,6 +321,8 @@ namespace Err_Lens
             ITextViewLine lastVisibleLine = viewLines.LastVisibleLine;
             if (firstVisibleLine == null || lastVisibleLine == null)
             {
+                ClearAllAdornments();
+                _lastRenderSignature = null;
                 return;
             }
 
@@ -300,6 +333,12 @@ namespace Err_Lens
             Dictionary<int, LineDiagnosticInfo> diagnosticsByLine = CollectLineDiagnostics(snapshot, visibleSpans, options);
             if (diagnosticsByLine.Count == 0)
             {
+                if (!string.Equals(_lastRenderSignature, EmptyRenderSignature, StringComparison.Ordinal))
+                {
+                    ClearAllAdornments();
+                    _lastRenderSignature = EmptyRenderSignature;
+                }
+
                 _viewState.UpdateMessageLayouts(snapshot, new Dictionary<int, double>(), new HashSet<string>());
                 return;
             }
@@ -307,9 +346,17 @@ namespace Err_Lens
             EnsurePalette(options);
             EnsureLineOverlapCacheContext(snapshot.LineCount);
 
+            // When the toggle hotkey has hidden messages, only lines the user explicitly revealed (by
+            // clicking their indicator dot) render full badges; every other diagnostic line collapses to
+            // a single severity-colored dot on the right edge.
+            bool messagesVisible = ErrLensRuntimeOptions.MessagesVisible;
+            Dictionary<int, LineDiagnosticInfo> shownByLine = messagesVisible
+                ? diagnosticsByLine
+                : FilterRevealedLines(diagnosticsByLine);
+
             var lineBottomSpaces = new Dictionary<int, double>();
             var expandableMessageKeys = new HashSet<string>(StringComparer.Ordinal);
-            Dictionary<int, LineBadgeLayout> badgeLayouts = BuildBadgeLayouts(viewLines, diagnosticsByLine, lineBottomSpaces, expandableMessageKeys);
+            Dictionary<int, LineBadgeLayout> badgeLayouts = BuildBadgeLayouts(viewLines, shownByLine, lineBottomSpaces, expandableMessageKeys);
 
             if (_viewState.UpdateMessageLayouts(snapshot, lineBottomSpaces, expandableMessageKeys))
             {
@@ -319,6 +366,18 @@ namespace Err_Lens
                 return;
             }
 
+            // Skip the rebuild when the visible result is identical to what is already on screen. The Error
+            // List poll redraws on a timer; without this guard it would tear down and recreate the badge or
+            // dot under the cursor every cycle, making its hover tooltip flicker and sometimes vanish.
+            string signature = BuildRenderSignature(viewLines, diagnosticsByLine, shownByLine, badgeLayouts, messagesVisible);
+            if (string.Equals(signature, _lastRenderSignature, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            ClearAllAdornments();
+            _lastRenderSignature = signature;
+
             foreach (ITextViewLine line in viewLines)
             {
                 int lineNumber = line.Start.GetContainingLine().LineNumber;
@@ -327,19 +386,210 @@ namespace Err_Lens
                     continue;
                 }
 
-                DrawLineBackground(line, info, options);
+                if (shownByLine.ContainsKey(lineNumber))
+                {
+                    DrawLineBackground(line, info, options);
 
-                if (!line.IsLastTextViewLineForSnapshotLine)
+                    if (!line.IsLastTextViewLineForSnapshotLine)
+                    {
+                        continue;
+                    }
+
+                    if (badgeLayouts.TryGetValue(lineNumber, out LineBadgeLayout badgeLayout))
+                    {
+                        bool renderBelow = _viewState.ShouldRenderMessageBelow(snapshot, lineNumber);
+                        DrawMessageBadges(line, lineNumber, badgeLayout, renderBelow, options);
+                    }
+
+                    continue;
+                }
+
+                // Hidden line (dot mode). Optionally keep the line background highlight (following the
+                // normal coloring rules) on every view line of this snapshot line.
+                if (options != null && options.ShowLineColorWhenMinimized)
+                {
+                    DrawLineBackground(line, info, options);
+                }
+
+                // Draw a single severity-colored indicator dot on the last view line for this snapshot
+                // line so wrapped lines still get exactly one dot.
+                if (line.IsLastTextViewLineForSnapshotLine)
+                {
+                    DrawLineIndicatorDot(line, lineNumber, info);
+                }
+            }
+        }
+
+        private void ClearAllAdornments()
+        {
+            _lineLayer.RemoveAllAdornments();
+            _messageLayer.RemoveAllAdornments();
+        }
+
+        // Inputs: the resolved render plan (geometry, diagnostics, shown/dot split, badge layouts, mode).
+        // Processing: serializes everything that affects the drawn output into a compact string so two
+        // identical renders compare equal and the redundant rebuild can be skipped.
+        // Return behavior: a signature string for comparison against the previous render.
+        private string BuildRenderSignature(
+            ITextViewLineCollection viewLines,
+            Dictionary<int, LineDiagnosticInfo> diagnosticsByLine,
+            Dictionary<int, LineDiagnosticInfo> shownByLine,
+            Dictionary<int, LineBadgeLayout> badgeLayouts,
+            bool messagesVisible)
+        {
+            var sb = new StringBuilder(256);
+            sb.Append(ErrLensRuntimeOptions.Version).Append('|');
+            sb.Append(messagesVisible ? '1' : '0').Append('|');
+            sb.Append(Math.Round(_view.ViewportLeft, 1)).Append(',');
+            sb.Append(Math.Round(_view.ViewportWidth, 1)).Append(',');
+            sb.Append(Math.Round(_view.ViewportTop, 1)).Append(',');
+            sb.Append(Math.Round(_view.ZoomLevel, 2)).Append(';');
+
+            foreach (ITextViewLine line in viewLines)
+            {
+                int lineNumber = line.Start.GetContainingLine().LineNumber;
+                if (!diagnosticsByLine.TryGetValue(lineNumber, out LineDiagnosticInfo info))
                 {
                     continue;
                 }
 
-                if (badgeLayouts.TryGetValue(lineNumber, out LineBadgeLayout badgeLayout))
+                sb.Append(lineNumber).Append(':');
+                sb.Append(Math.Round(line.Top, 1)).Append(',');
+                sb.Append(Math.Round(line.Height, 1)).Append(',');
+                sb.Append(line.IsLastTextViewLineForSnapshotLine ? 'L' : '_');
+
+                if (shownByLine.ContainsKey(lineNumber) && badgeLayouts.TryGetValue(lineNumber, out LineBadgeLayout layout))
                 {
-                    bool renderBelow = _viewState.ShouldRenderMessageBelow(snapshot, lineNumber);
-                    DrawMessageBadges(line, lineNumber, badgeLayout, renderBelow, options);
+                    sb.Append("S").Append(layout.RenderBelow ? 'b' : 'i');
+                    foreach (BadgeLayout row in layout.Rows)
+                    {
+                        sb.Append('#').Append((int)row.Severity)
+                          .Append(row.IsExpanded ? 'e' : 'c')
+                          .Append(Math.Round(row.RowHeight, 1)).Append('~').Append(row.Text);
+                    }
+                }
+                else
+                {
+                    // Dot mode: the dot color and its hover tooltip both depend on severity + messages.
+                    sb.Append('D').Append((int)info.HighestSeverity);
+                    foreach (DiagnosticEntry diagnostic in info.Diagnostics)
+                    {
+                        sb.Append('#').Append((int)diagnostic.Severity).Append('~').Append(diagnostic.Message);
+                    }
+                }
+
+                sb.Append(';');
+            }
+
+            return sb.ToString();
+        }
+
+        // Inputs: every diagnostic line currently in view.
+        // Processing: keeps only the lines the user revealed by clicking their indicator dot.
+        // Return behavior: a new map limited to revealed lines (empty when none are revealed).
+        private Dictionary<int, LineDiagnosticInfo> FilterRevealedLines(Dictionary<int, LineDiagnosticInfo> diagnosticsByLine)
+        {
+            var revealed = new Dictionary<int, LineDiagnosticInfo>();
+            foreach (KeyValuePair<int, LineDiagnosticInfo> pair in diagnosticsByLine)
+            {
+                if (_viewState.IsLineRevealed(pair.Key))
+                {
+                    revealed.Add(pair.Key, pair.Value);
                 }
             }
+
+            return revealed;
+        }
+
+        // Inputs: a view line that has diagnostics while messages are globally hidden.
+        // Processing: draws a small severity-colored circle on the right edge with a tooltip listing every
+        // message on the line; clicking it reveals that line's full messages.
+        // Return behavior: no value is returned; the dot is added to the message adornment layer.
+        private void DrawLineIndicatorDot(ITextViewLine line, int lineNumber, LineDiagnosticInfo info)
+        {
+            var dot = new Ellipse
+            {
+                Width = IndicatorDotSize,
+                Height = IndicatorDotSize,
+                Fill = GetMessageBrush(info.HighestSeverity),
+                Stroke = IndicatorDotStrokeBrush,
+                StrokeThickness = 1.0,
+                Cursor = Cursors.Hand,
+                IsHitTestVisible = true,
+                ToolTip = BuildIndicatorTooltip(info)
+            };
+
+            ToolTipService.SetInitialShowDelay(dot, 150);
+            ToolTipService.SetShowDuration(dot, 60000);
+            ToolTipService.SetBetweenShowDelay(dot, 0);
+
+            dot.MouseLeftButtonDown += (sender, e) =>
+            {
+                // Mark handled so the click reveals the line instead of moving the caret.
+                e.Handled = true;
+                RevealLine(lineNumber);
+            };
+
+            double x = _view.ViewportLeft + Math.Max(0.0, _view.ViewportWidth - IndicatorDotSize - IndicatorDotRightMargin);
+            double y = line.Top + Math.Max(0.0, (line.Height - IndicatorDotSize) / 2.0);
+
+            Canvas.SetLeft(dot, x);
+            Canvas.SetTop(dot, y);
+            _messageLayer.AddAdornment(AdornmentPositioningBehavior.OwnerControlled, null, dot, dot, null);
+        }
+
+        // Inputs: the diagnostics collected for a single line.
+        // Processing: stacks each full message as a wrapped, severity-colored text block.
+        // Return behavior: a panel suitable for use as the indicator dot's tooltip content.
+        private FrameworkElement BuildIndicatorTooltip(LineDiagnosticInfo info)
+        {
+            var panel = new StackPanel { MaxWidth = 600.0 };
+            IReadOnlyList<DiagnosticEntry> diagnostics = info.Diagnostics;
+
+            for (int i = 0; i < diagnostics.Count; i++)
+            {
+                DiagnosticEntry diagnostic = diagnostics[i];
+                var messageBlock = new TextBlock
+                {
+                    Text = diagnostic.Message,
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = GetSeverityTextBrush(diagnostic.Severity),
+                    FontFamily = _palette.MessageFontFamily,
+                    FontSize = _palette.MessageFontSize
+                };
+
+                if (i > 0)
+                {
+                    messageBlock.Margin = new Thickness(0.0, 4.0, 0.0, 0.0);
+                }
+
+                panel.Children.Add(messageBlock);
+            }
+
+            return panel;
+        }
+
+        // Inputs: the line number whose indicator dot was clicked.
+        // Processing: records the reveal and forces a layout + redraw so the line's badges appear and any
+        // below-line space is reserved.
+        // Return behavior: no value is returned; no-op if the line was already revealed.
+        private void RevealLine(int lineNumber)
+        {
+            if (!_viewState.RevealLine(lineNumber))
+            {
+                return;
+            }
+
+            InvalidateLineOverlapCache();
+            RequestImmediateLayoutRefresh();
+            QueueRedraw();
+        }
+
+        private static Brush CreateIndicatorDotStrokeBrush()
+        {
+            var brush = new SolidColorBrush(Color.FromArgb(0x99, 0x00, 0x00, 0x00));
+            brush.Freeze();
+            return brush;
         }
 
         private Dictionary<int, LineBadgeLayout> BuildBadgeLayouts(
@@ -406,13 +656,15 @@ namespace Err_Lens
                     Uri detailUri = BuildDiagnosticDetailUri(diagnostic);
                     rows.Add(new BadgeLayout(
                         badgeText,
+                        diagnostic.Message,
                         badgeSize,
                         diagnostic.Severity,
                         isExpandable,
                         isExpanded,
                         expansionKey,
                         detailUri,
-                        rowHeight));
+                        rowHeight,
+                        info.TriggerPosition));
                 }
 
                 if (rows.Count == 0)
@@ -1600,6 +1852,13 @@ namespace Err_Lens
                     diagnosticsByLine[lineNumber] = info;
                 }
 
+                // Anchor Quick Info at the squiggle start on its first line, and at the line start for any
+                // continuation lines of a multi-line span.
+                int triggerPosition = lineNumber == startLine
+                    ? mappedSpan.Start.Position
+                    : mappedSpan.Snapshot.GetLineFromLineNumber(lineNumber).Start.Position;
+                info.SetTriggerPositionIfUnset(triggerPosition);
+
                 info.AddDiagnostic(severity, message);
             }
         }
@@ -1771,6 +2030,9 @@ namespace Err_Lens
 
                 Border inlineBadge = CreateBadgeElement(
                     inlineRow.Text,
+                    inlineRow.FullMessage,
+                    inlineRow.Severity,
+                    inlineRow.TriggerPosition,
                     inlineRow.IsExpanded,
                     inlineRow.IsExpandable,
                     inlineTextBrush,
@@ -1778,6 +2040,9 @@ namespace Err_Lens
                     inlineRow.ExpansionKey,
                     inlineRow.DetailUri,
                     true);
+
+                // Render at the padded measured width so trailing characters are never clipped.
+                inlineBadge.Width = inlineRow.Size.Width;
 
                 double inlineX = GetInlineBadgeLeft(inlineRow.Size.Width);
                 double inlineY = line.Top + Math.Max(0.0, (line.Height - inlineRow.Size.Height) / 2.0);
@@ -1802,6 +2067,9 @@ namespace Err_Lens
 
                 Border badge = CreateBadgeElement(
                     row.Text,
+                    row.FullMessage,
+                    row.Severity,
+                    row.TriggerPosition,
                     row.IsExpanded,
                     row.IsExpandable,
                     rowTextBrush,
@@ -1809,6 +2077,9 @@ namespace Err_Lens
                     row.ExpansionKey,
                     row.DetailUri,
                     true);
+
+                // Render at the padded measured width so trailing characters are never clipped.
+                badge.Width = row.Size.Width;
 
                 double x = GetInlineBadgeLeft(row.Size.Width);
                 double y = currentTop + Math.Max(0.0, (row.RowHeight - row.Size.Height) / 2.0);
@@ -1827,6 +2098,9 @@ namespace Err_Lens
 
         private Border CreateBadgeElement(
             string text,
+            string fullMessage,
+            ErrorSeverity severity,
+            int triggerPosition,
             bool expanded,
             bool expandable,
             Brush textBrush,
@@ -1837,7 +2111,6 @@ namespace Err_Lens
         {
             var textBlock = new TextBlock
             {
-                Text = text,
                 Foreground = textBrush,
                 FontFamily = _palette.MessageFontFamily,
                 FontSize = _palette.MessageFontSize,
@@ -1846,6 +2119,15 @@ namespace Err_Lens
                 TextWrapping = expanded ? TextWrapping.Wrap : TextWrapping.NoWrap,
                 VerticalAlignment = VerticalAlignment.Center
             };
+
+            // Force the same text metrics for both the off-tree MeasureBadge pass and the on-tree render.
+            // Without this the measure runs in Ideal mode while the rendered badge inherits the editor's
+            // Display mode, making the rendered text wider than measured and clipping trailing characters.
+            TextOptions.SetTextFormattingMode(textBlock, TextFormattingMode.Display);
+
+            // Split off a leading diagnostic code (e.g. "CS0103:" / "VCR003:") into its own clickable run so
+            // that only the code opens the online docs; clicking the rest opens an in-editor detail popup.
+            Run codeRun = BuildBadgeInlines(textBlock, text, detailUri);
 
             var layoutRoot = new DockPanel
             {
@@ -1876,23 +2158,235 @@ namespace Err_Lens
                 Child = layoutRoot,
                 Background = backgroundBrush,
                 CornerRadius = new CornerRadius(MessageCornerRadius),
-                Cursor = enableInteraction && detailUri != null ? Cursors.Hand : null,
-                IsHitTestVisible = enableInteraction && (detailUri != null || expandable),
+                IsHitTestVisible = enableInteraction,
                 MaxWidth = GetBadgeMaxWidth()
             };
 
-            if (enableInteraction && detailUri != null)
+            if (enableInteraction)
             {
-                badge.ToolTip = ErrLensUiLanguage.IsChinese ? "打开错误详细信息" : "Open diagnostic details";
+                bool zh = ErrLensUiLanguage.IsChinese;
+
+                // Clicking anywhere on the badge except the code opens VS's built-in error details.
+                badge.ToolTip = zh ? "查看错误详情" : "Show diagnostic details";
                 badge.MouseLeftButtonDown += (sender, e) =>
                 {
-                    // 鼠标按下时立即标记事件，避免编辑器同时处理光标定位。
                     e.Handled = true;
-                    OpenDiagnosticDetail(detailUri);
+                    ShowVsErrorDetails(triggerPosition, severity, string.IsNullOrWhiteSpace(fullMessage) ? text : fullMessage, badge);
                 };
+
+                // Only the leading code opens the online documentation in the browser.
+                if (codeRun != null && detailUri != null)
+                {
+                    codeRun.Cursor = Cursors.Hand;
+                    codeRun.TextDecorations = TextDecorations.Underline;
+                    codeRun.ToolTip = zh ? "在浏览器中打开该错误代码的文档" : "Open this code's docs in the browser";
+                    codeRun.MouseLeftButtonDown += (sender, e) =>
+                    {
+                        // Handle here so the badge's popup handler does not also run for code clicks.
+                        e.Handled = true;
+                        OpenDiagnosticDetail(detailUri);
+                    };
+                }
             }
 
             return badge;
+        }
+
+        // Inputs: the badge text block, its display text, and the optional online-docs target.
+        // Processing: when the text begins (after optional leading whitespace) with a diagnostic code and a
+        // docs URL exists, splits the text into a code run plus the remaining runs; otherwise sets plain text.
+        // Return behavior: returns the code Run when a split happened (so the caller can wire its click), else null.
+        private Run BuildBadgeInlines(TextBlock textBlock, string text, Uri detailUri)
+        {
+            if (string.IsNullOrEmpty(text) || detailUri == null)
+            {
+                textBlock.Text = text;
+                return null;
+            }
+
+            string code = ExtractDiagnosticCodeToken(text);
+            if (string.IsNullOrEmpty(code))
+            {
+                textBlock.Text = text;
+                return null;
+            }
+
+            int codeStart = text.IndexOf(code, StringComparison.Ordinal);
+            if (codeStart < 0)
+            {
+                textBlock.Text = text;
+                return null;
+            }
+
+            // Only treat the code as a clickable prefix when nothing but whitespace precedes it, so codes
+            // appearing mid-sentence are left as plain text.
+            for (int i = 0; i < codeStart; i++)
+            {
+                if (!char.IsWhiteSpace(text[i]))
+                {
+                    textBlock.Text = text;
+                    return null;
+                }
+            }
+
+            int codeEnd = codeStart + code.Length;
+            if (codeEnd < text.Length && (text[codeEnd] == ':' || text[codeEnd] == '：'))
+            {
+                codeEnd++;
+            }
+
+            string before = text.Substring(0, codeStart);
+            string codeText = text.Substring(codeStart, codeEnd - codeStart);
+            string rest = text.Substring(codeEnd);
+
+            textBlock.Text = string.Empty;
+            if (before.Length > 0)
+            {
+                textBlock.Inlines.Add(new Run(before));
+            }
+
+            var codeRun = new Run(codeText);
+            textBlock.Inlines.Add(codeRun);
+
+            if (rest.Length > 0)
+            {
+                textBlock.Inlines.Add(new Run(rest));
+            }
+
+            return codeRun;
+        }
+
+        // Inputs: the squiggle position to navigate to (-1 if none), severity, full message, badge anchor.
+        // Processing: moves the caret onto the diagnostic, then brings Visual Studio's Error List (its
+        // diagnostic details window) to the front and gives it focus; falls back to an in-editor popup when
+        // the window cannot be surfaced.
+        // Return behavior: no value is returned.
+        private void ShowVsErrorDetails(int triggerPosition, ErrorSeverity severity, string message, UIElement anchor)
+        {
+            // Dismiss our fallback popup if it is open so the two detail views never overlap.
+            if (_detailPopup != null)
+            {
+                _detailPopup.IsOpen = false;
+                _detailPopup = null;
+            }
+
+            // Move the caret onto the diagnostic so the editor lines up with what the details window shows.
+            NavigateCaretTo(triggerPosition);
+
+            if (!ActivateErrorListWindow())
+            {
+                // The Error List could not be surfaced; show the full message inline as a fallback.
+                ShowInternalDetailsPopup(anchor, severity, message);
+            }
+        }
+
+        private void NavigateCaretTo(int position)
+        {
+            ITextSnapshot snapshot = _view.TextSnapshot;
+            if (snapshot == null || position < 0 || position > snapshot.Length)
+            {
+                return;
+            }
+
+            try
+            {
+                var point = new SnapshotPoint(snapshot, position);
+                _view.Caret.MoveTo(point);
+                _view.ViewScroller.EnsureSpanVisible(new SnapshotSpan(point, 0));
+            }
+            catch
+            {
+                // Caret navigation is best-effort; never let it break the click handler.
+            }
+        }
+
+        // Inputs: none (uses the global shell service).
+        // Processing: locates the Error List tool window by its well-known GUID, forcing creation if needed,
+        // then shows it — which both surfaces the window and transfers focus to it.
+        // Return behavior: true when the window was shown; false if the shell service was unavailable.
+        private static bool ActivateErrorListWindow()
+        {
+            // This is only ever reached from a UI-thread mouse click, so the shell access below is safe.
+#pragma warning disable VSTHRD010
+            try
+            {
+                // Standard GUID of the Error List tool window (EnvDTE vsWindowKindErrorList).
+                var errorListGuid = new Guid("D78612C7-9962-4B83-95D9-268046DAD23A");
+                if (ServiceProvider.GlobalProvider.GetService(typeof(SVsUIShell)) is IVsUIShell uiShell &&
+                    ErrorHandler.Succeeded(uiShell.FindToolWindow((uint)__VSFINDTOOLWIN.FTW_fForceCreate, ref errorListGuid, out IVsWindowFrame frame)) &&
+                    frame != null)
+                {
+                    return ErrorHandler.Succeeded(frame.Show());
+                }
+            }
+            catch
+            {
+                // Fall back to the inline popup when the shell service is not available.
+            }
+#pragma warning restore VSTHRD010
+
+            return false;
+        }
+
+        // Inputs: the badge to anchor against, the diagnostic severity, and the full message text.
+        // Processing: shows a single dismiss-on-click-away tooltip-styled popup with the complete message,
+        // replacing any popup already open so details never stack up.
+        // Return behavior: no value is returned.
+        private void ShowInternalDetailsPopup(UIElement anchor, ErrorSeverity severity, string message)
+        {
+            if (_detailPopup != null)
+            {
+                _detailPopup.IsOpen = false;
+                _detailPopup = null;
+            }
+
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                return;
+            }
+
+            var content = new Border
+            {
+                Background = SystemColors.InfoBrush,
+                BorderBrush = GetMessageBrush(severity),
+                BorderThickness = new Thickness(1.0),
+                CornerRadius = new CornerRadius(MessageCornerRadius),
+                Padding = new Thickness(8.0, 6.0, 8.0, 6.0),
+                MaxWidth = 600.0,
+                Child = new TextBlock
+                {
+                    Text = message,
+                    TextWrapping = TextWrapping.Wrap,
+                    Foreground = SystemColors.InfoTextBrush,
+                    FontFamily = _palette.MessageFontFamily,
+                    FontSize = _palette.MessageFontSize
+                }
+            };
+
+            var popup = new System.Windows.Controls.Primitives.Popup
+            {
+                Child = content,
+                PlacementTarget = anchor,
+                Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+                StaysOpen = false,
+                AllowsTransparency = true,
+                PopupAnimation = System.Windows.Controls.Primitives.PopupAnimation.Fade
+            };
+
+            _detailPopup = popup;
+
+            // Defer opening to after the current mouse-down has finished routing. Opening a StaysOpen=false
+            // popup synchronously inside the click handler makes WPF treat that same click as an outside
+            // press and dismiss the popup immediately, so it appears to never show.
+#pragma warning disable VSTHRD001, VSTHRD110
+            _view.VisualElement.Dispatcher.BeginInvoke(new Action(() =>
+            {
+                if (!_isClosed && ReferenceEquals(_detailPopup, popup))
+                {
+                    popup.IsOpen = true;
+                }
+            }), DispatcherPriority.Input);
+#pragma warning restore VSTHRD001, VSTHRD110
         }
 
         private static Path CreateExpandGlyph(bool expanded, Brush foreground)
@@ -2016,6 +2510,9 @@ namespace Err_Lens
         {
             Border badge = CreateBadgeElement(
                 text,
+                text,
+                ErrorSeverity.Error,
+                -1,
                 expanded,
                 expandable,
                 Brushes.White,
@@ -2024,8 +2521,13 @@ namespace Err_Lens
                 null,
                 false);
 
-            badge.Measure(new Size(GetBadgeMaxWidth(), double.PositiveInfinity));
-            return badge.DesiredSize;
+            double maxWidth = GetBadgeMaxWidth();
+            badge.Measure(new Size(maxWidth, double.PositiveInfinity));
+
+            // Round up and pad the width so the rendered badge always has room for the full text; cap at
+            // the available width so genuinely long messages still ellipsize instead of overflowing.
+            double paddedWidth = Math.Min(maxWidth, Math.Ceiling(badge.DesiredSize.Width) + BadgeTextWidthSlack);
+            return new Size(paddedWidth, badge.DesiredSize.Height);
         }
 
         private Brush GetLineBrush(ErrorSeverity severity)
@@ -2683,15 +3185,18 @@ namespace Err_Lens
         {
             public BadgeLayout(
                 string text,
+                string fullMessage,
                 Size size,
                 ErrorSeverity severity,
                 bool isExpandable,
                 bool isExpanded,
                 string expansionKey,
                 Uri detailUri,
-                double rowHeight)
+                double rowHeight,
+                int triggerPosition)
             {
                 Text = text;
+                FullMessage = fullMessage;
                 Size = size;
                 Severity = severity;
                 IsExpandable = isExpandable;
@@ -2699,9 +3204,14 @@ namespace Err_Lens
                 ExpansionKey = expansionKey;
                 DetailUri = detailUri;
                 RowHeight = rowHeight;
+                TriggerPosition = triggerPosition;
             }
 
             public string Text { get; }
+
+            public string FullMessage { get; }
+
+            public int TriggerPosition { get; }
 
             public Size Size { get; }
 
@@ -3133,6 +3643,18 @@ namespace Err_Lens
 
             public IReadOnlyList<DiagnosticEntry> Diagnostics => _diagnostics;
 
+            // Buffer position of the squiggle this line belongs to (-1 when only Error List build items,
+            // which have no editor span, contributed the diagnostic). Used to anchor VS Quick Info.
+            public int TriggerPosition { get; private set; } = -1;
+
+            public void SetTriggerPositionIfUnset(int position)
+            {
+                if (TriggerPosition < 0 && position >= 0)
+                {
+                    TriggerPosition = position;
+                }
+            }
+
             public void AddDiagnostic(ErrorSeverity severity, string message)
             {
                 if (severity > HighestSeverity)
@@ -3239,6 +3761,7 @@ namespace Err_Lens
         private Dictionary<int, double> _lineBottomSpaces = new Dictionary<int, double>();
         private HashSet<string> _expandableMessageKeys = new HashSet<string>(StringComparer.Ordinal);
         private HashSet<string> _expandedMessageKeys = new HashSet<string>(StringComparer.Ordinal);
+        private readonly HashSet<int> _revealedLines = new HashSet<int>();
 
         public bool UpdateMessageLayouts(ITextSnapshot snapshot, Dictionary<int, double> lineBottomSpaces, HashSet<string> expandableMessageKeys)
         {
@@ -3311,6 +3834,46 @@ namespace Err_Lens
         public bool ShouldRenderMessageBelow(ITextSnapshot snapshot, int lineNumber)
         {
             return GetMessageBottomSpace(snapshot, lineNumber) > 0.01;
+        }
+
+        // Inputs: a snapshot line number.
+        // Processing: reports whether the user clicked this line's indicator dot to reveal it while
+        // messages are globally hidden.
+        // Return behavior: true when the line should render full badges despite the hidden state.
+        public bool IsLineRevealed(int lineNumber)
+        {
+            lock (_gate)
+            {
+                return _revealedLines.Contains(lineNumber);
+            }
+        }
+
+        // Inputs: a snapshot line number whose indicator dot was clicked.
+        // Processing: adds the line to the revealed set.
+        // Return behavior: true when newly revealed; false if it was already revealed.
+        public bool RevealLine(int lineNumber)
+        {
+            lock (_gate)
+            {
+                return _revealedLines.Add(lineNumber);
+            }
+        }
+
+        // Inputs: none.
+        // Processing: drops all per-line reveals, used whenever the global visibility toggle flips.
+        // Return behavior: true when something was cleared; false when the set was already empty.
+        public bool ClearRevealedLines()
+        {
+            lock (_gate)
+            {
+                if (_revealedLines.Count == 0)
+                {
+                    return false;
+                }
+
+                _revealedLines.Clear();
+                return true;
+            }
         }
 
         public double GetMessageBottomSpace(ITextSnapshot snapshot, int lineNumber)

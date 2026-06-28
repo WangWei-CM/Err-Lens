@@ -2,8 +2,10 @@ using Microsoft.VisualStudio.Shell;
 using System;
 using System.ComponentModel;
 using System.Globalization;
+using System.Drawing.Design;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Windows.Input;
 using System.Windows.Media;
 using Task = System.Threading.Tasks.Task;
 
@@ -25,6 +27,23 @@ namespace Err_Lens
 
             Instance = this;
             ErrLensRuntimeOptions.Apply((ErrLensOptionsPage)GetDialogPage(typeof(ErrLensOptionsPage)));
+
+            // Keep the persisted "Show Messages" switch in sync when the hotkey flips visibility, so the
+            // options page always reflects the current mode (and the choice survives restarts).
+            ErrLensRuntimeOptions.VisibilityChanged += OnVisibilityChangedPersist;
+        }
+
+        private void OnVisibilityChangedPersist(object sender, EventArgs e)
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+
+            var page = (ErrLensOptionsPage)GetDialogPage(typeof(ErrLensOptionsPage));
+            bool current = ErrLensRuntimeOptions.MessagesVisible;
+            if (page.ShowMessages != current)
+            {
+                page.ShowMessages = current;
+                page.SaveSettingsToStorage();
+            }
         }
     }
 
@@ -111,6 +130,12 @@ namespace Err_Lens
         [DefaultValue("#008AE0")]
         public string HintColor { get; set; } = "#008AE0";
 
+        [LocalizedCategory("Colors", "颜色")]
+        [LocalizedDisplayName("Message Text Color", "消息文字颜色")]
+        [LocalizedDescription("Text color for diagnostic messages. The default white can be unreadable on light backgrounds—pick a dark color in that case. Use #RRGGBB, #AARRGGBB, or A,R,G,B. (Ignored when 'Color Message' is on, which colors text by severity.)", "诊断消息的文字颜色。默认白色在浅色背景上可能难以辨认，此时请选择深色。支持 #RRGGBB、#AARRGGBB 或 A,R,G,B。（当开启“着色消息”按级别着色文字时此项无效。）")]
+        [DefaultValue("#FFFFFF")]
+        public string MessageTextColor { get; set; } = "#FFFFFF";
+
         // Inputs: persisted Visual Studio option values for each diagnostic severity.
         // Processing: DialogPage renders bool properties as check boxes automatically, so each
         // property maps directly to a visibility toggle in Tools > Options.
@@ -193,6 +218,39 @@ namespace Err_Lens
         [DefaultValue(11d)]
         public double MessageFontSize { get; set; } = 11d;
 
+        // Inputs: a key chord typed by the user, written as modifiers joined by '+', e.g. "Alt+H",
+        // "Ctrl+Shift+M". Leave blank to disable the toggle hotkey entirely.
+        // Processing: parsed at apply time into a key + modifier mask that the editor key processor
+        // compares against live keystrokes to show or hide every Err Lens adornment at once.
+        // Return behavior: returns the stored hotkey string for the options grid.
+        [LocalizedCategory("Shortcuts", "快捷键")]
+        [LocalizedDisplayName("Toggle Messages Hotkey", "显示/隐藏快捷键")]
+        [LocalizedDescription("Key chord that shows or hides all Err Lens highlights and messages at once. Empty (disabled) by default to avoid conflicts—click the '...' button and press the keys you want to set one; Delete clears it.", "用于一次性显示或隐藏所有 Err Lens 高亮与消息的快捷键。默认留空（禁用）以避免冲突——点击 “...” 按钮后按下想要的组合键即可设置；按 Delete 清除。")]
+        [DefaultValue("")]
+        [Editor(typeof(HotkeyUITypeEditor), typeof(UITypeEditor))]
+        public string ToggleMessagesHotkey { get; set; } = "";
+
+        // Inputs: persisted master visibility state shared with the toggle hotkey.
+        // Processing: true shows every Err Lens highlight and message (full mode); false switches to dot
+        // mode, where lines with diagnostics show only a small right-side indicator dot. The hotkey flips
+        // this same value, and hotkey changes are written back here so the two stay in sync.
+        // Return behavior: returns the stored flag for the options grid.
+        [LocalizedCategory("Shortcuts", "快捷键")]
+        [LocalizedDisplayName("Show Messages", "显示消息")]
+        [LocalizedDescription("Master switch shared with the toggle hotkey. On: show all highlights and messages. Off: dot mode — each diagnostic line shows only a small dot on the right (hover to read, click to reveal that line).", "与快捷键联动的总开关。开启：显示所有高亮与消息；关闭：圆点模式——每个有诊断的行右侧仅显示一个小圆点（悬停查看、点击展开该行）。")]
+        [DefaultValue(true)]
+        public bool ShowMessages { get; set; } = true;
+
+        // Inputs: persisted choice for dot-mode line coloring.
+        // Processing: when true, diagnostic lines collapsed to an indicator dot still paint their line
+        // background highlight following the normal coloring rules; when false they show only the dot.
+        // Return behavior: returns the stored flag for the options grid.
+        [LocalizedCategory("Shortcuts", "快捷键")]
+        [LocalizedDisplayName("Show Line Color When Minimized", "最小化后显示行颜色")]
+        [LocalizedDescription("In dot mode (messages hidden), still paint the line background highlight following the normal coloring rules even though messages are collapsed to a dot. Off: minimized lines show only the dot.", "在圆点模式（消息已隐藏）下，即使消息已缩为圆点，仍按常规着色规则绘制行背景高亮。关闭时：最小化的行仅显示圆点。")]
+        [DefaultValue(false)]
+        public bool ShowLineColorWhenMinimized { get; set; } = false;
+
         protected override void OnApply(PageApplyEventArgs e)
         {
             base.OnApply(e);
@@ -207,7 +265,17 @@ namespace Err_Lens
         private static int _version;
         private static ErrLensColorPalette _current = ErrLensColorPalette.Default;
 
+        // Runtime toggle state: whether Err Lens adornments are currently shown (full mode) or collapsed
+        // to indicator dots (dot mode), plus the parsed hotkey that flips that state. This mirrors the
+        // persisted "Show Messages" option, so it is initialized from and written back to the options page.
+        private static bool _messagesVisible = true;
+        private static Key _toggleKey = Key.None;
+        private static ModifierKeys _toggleModifiers = ModifierKeys.None;
+
         public static event EventHandler OptionsChanged;
+
+        // Raised whenever the master show/hide state changes so every editor view can redraw.
+        public static event EventHandler VisibilityChanged;
 
         public static int Version
         {
@@ -237,9 +305,17 @@ namespace Err_Lens
                 ? ErrLensColorPalette.Default
                 : ErrLensColorPalette.From(page);
 
+            ParseHotkey(page?.ToggleMessagesHotkey, out Key toggleKey, out ModifierKeys toggleModifiers);
+            bool messagesVisible = page?.ShowMessages ?? true;
+
+            bool visibilityChanged;
             lock (Gate)
             {
                 _current = palette;
+                _toggleKey = toggleKey;
+                _toggleModifiers = toggleModifiers;
+                visibilityChanged = _messagesVisible != messagesVisible;
+                _messagesVisible = messagesVisible;
                 unchecked
                 {
                     _version++;
@@ -247,6 +323,129 @@ namespace Err_Lens
             }
 
             OptionsChanged?.Invoke(null, EventArgs.Empty);
+
+            // Changing the switch in the options page must behave exactly like pressing the hotkey.
+            if (visibilityChanged)
+            {
+                VisibilityChanged?.Invoke(null, EventArgs.Empty);
+            }
+        }
+
+        // Inputs: whether Err Lens adornments are currently rendered.
+        // Processing: read under the shared gate so render callers see a consistent snapshot.
+        // Return behavior: true when adornments should be drawn, false when hidden by the toggle.
+        public static bool MessagesVisible
+        {
+            get
+            {
+                lock (Gate)
+                {
+                    return _messagesVisible;
+                }
+            }
+        }
+
+        // Inputs: a toggle request from the editor key processor.
+        // Processing: flips the master visibility flag and notifies all live views.
+        // Return behavior: no value is returned; views redraw via VisibilityChanged.
+        public static void ToggleMessagesVisible()
+        {
+            lock (Gate)
+            {
+                _messagesVisible = !_messagesVisible;
+            }
+
+            VisibilityChanged?.Invoke(null, EventArgs.Empty);
+        }
+
+        // Inputs: a key and active modifier mask captured from a live keystroke.
+        // Processing: compares them against the configured toggle hotkey under the shared gate.
+        // Return behavior: true when the keystroke matches the configured (non-empty) hotkey.
+        public static bool MatchesToggleHotkey(Key key, ModifierKeys modifiers)
+        {
+            lock (Gate)
+            {
+                return _toggleKey != Key.None && key == _toggleKey && modifiers == _toggleModifiers;
+            }
+        }
+
+        // Inputs: a hotkey string such as "Alt+H" or "Ctrl+Shift+M" (null/blank disables the hotkey).
+        // Processing: splits on '+', accumulates modifier tokens, and converts the final token to a Key.
+        // Return behavior: outputs Key.None / ModifierKeys.None when the string is empty or invalid.
+        private static void ParseHotkey(string text, out Key key, out ModifierKeys modifiers)
+        {
+            key = Key.None;
+            modifiers = ModifierKeys.None;
+
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return;
+            }
+
+            Key parsedKey = Key.None;
+            ModifierKeys parsedModifiers = ModifierKeys.None;
+
+            foreach (string rawToken in text.Split('+'))
+            {
+                string token = rawToken.Trim();
+                if (token.Length == 0)
+                {
+                    continue;
+                }
+
+                switch (token.ToLowerInvariant())
+                {
+                    case "ctrl":
+                    case "control":
+                        parsedModifiers |= ModifierKeys.Control;
+                        break;
+                    case "alt":
+                        parsedModifiers |= ModifierKeys.Alt;
+                        break;
+                    case "shift":
+                        parsedModifiers |= ModifierKeys.Shift;
+                        break;
+                    case "win":
+                    case "windows":
+                        parsedModifiers |= ModifierKeys.Windows;
+                        break;
+                    default:
+                        if (!TryParseKey(token, out parsedKey))
+                        {
+                            // Unrecognized token: treat the whole chord as disabled rather than guess.
+                            return;
+                        }
+
+                        break;
+                }
+            }
+
+            key = parsedKey;
+            modifiers = parsedModifiers;
+        }
+
+        // Inputs: a single key token such as "H", "F8", or "Space".
+        // Processing: defers to the WPF KeyConverter so VS-style key names are accepted.
+        // Return behavior: true with the parsed Key on success; false on any conversion failure.
+        private static bool TryParseKey(string token, out Key key)
+        {
+            key = Key.None;
+
+            try
+            {
+                object converted = new KeyConverter().ConvertFromInvariantString(token);
+                if (converted is Key parsed)
+                {
+                    key = parsed;
+                    return true;
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            return false;
         }
     }
 
@@ -259,6 +458,7 @@ namespace Err_Lens
             Color.FromArgb(0xFF, 0xFF, 0x38, 0x38),
             Color.FromArgb(0xFF, 0xDB, 0x8B, 0x00),
             Color.FromArgb(0xFF, 0x00, 0x8A, 0xE0),
+            Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
             true,
             true,
             true,
@@ -271,7 +471,8 @@ namespace Err_Lens
             true,
             false,
             "Consolas",
-            11d);
+            11d,
+            false);
 
         // Inputs: validated color, visibility, layout, and font settings from the options page.
         // Processing: stores values in immutable properties so editor rendering can read a stable snapshot.
@@ -280,6 +481,7 @@ namespace Err_Lens
             Color errorColor,
             Color warningColor,
             Color hintColor,
+            Color messageTextColor,
             bool showHints,
             bool showWarnings,
             bool showErrors,
@@ -292,11 +494,13 @@ namespace Err_Lens
             bool enableLineAndBoxColoring,
             bool colorMessageText,
             string messageFontFamily,
-            double messageFontSize)
+            double messageFontSize,
+            bool showLineColorWhenMinimized)
         {
             ErrorColor = errorColor;
             WarningColor = warningColor;
             HintColor = hintColor;
+            MessageTextColor = messageTextColor;
             ShowHints = showHints;
             ShowWarnings = showWarnings;
             ShowErrors = showErrors;
@@ -310,6 +514,7 @@ namespace Err_Lens
             ColorMessageText = colorMessageText;
             MessageFontFamily = messageFontFamily;
             MessageFontSize = messageFontSize;
+            ShowLineColorWhenMinimized = showLineColorWhenMinimized;
         }
 
         public Color ErrorColor { get; }
@@ -318,7 +523,7 @@ namespace Err_Lens
 
         public Color HintColor { get; }
 
-        public Color MessageTextColor { get; } = Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF);
+        public Color MessageTextColor { get; }
 
         public bool ShowHints { get; }
 
@@ -346,12 +551,15 @@ namespace Err_Lens
 
         public double MessageFontSize { get; }
 
+        public bool ShowLineColorWhenMinimized { get; }
+
         public static ErrLensColorPalette From(ErrLensOptionsPage page)
         {
             return new ErrLensColorPalette(
                 ParseColor(page.ErrorColor, Default.ErrorColor),
                 ParseColor(page.WarningColor, Default.WarningColor),
                 ParseColor(page.HintColor, Default.HintColor),
+                ParseColor(page.MessageTextColor, Default.MessageTextColor),
                 page.ShowHints,
                 page.ShowWarnings,
                 page.ShowErrors,
@@ -364,7 +572,8 @@ namespace Err_Lens
                 page.EnableLineAndBoxColoring,
                 page.ColorMessageText,
                 NormalizeFontFamily(page.MessageFontFamily, Default.MessageFontFamily),
-                ParseFontSize(page.MessageFontSize, Default.MessageFontSize));
+                ParseFontSize(page.MessageFontSize, Default.MessageFontSize),
+                page.ShowLineColorWhenMinimized);
         }
 
         private static byte ParseAlpha(int value, byte fallback)
