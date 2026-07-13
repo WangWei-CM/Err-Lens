@@ -218,6 +218,12 @@ namespace Err_Lens
         [DefaultValue(11d)]
         public double MessageFontSize { get; set; } = 11d;
 
+        [LocalizedCategory("Appearance", "外观")]
+        [LocalizedDisplayName("Tooltip Max Lines", "悬停提示最大行数")]
+        [LocalizedDescription("Maximum number of visual lines shown in the full-message tooltip. Range: 1-50.", "完整消息悬停提示最多显示的视觉行数，支持范围 1-50。")]
+        [DefaultValue(3)]
+        public int TooltipLineCount { get; set; } = 3;
+
         // Inputs: a key chord typed by the user, written as modifiers joined by '+', e.g. "Alt+H",
         // "Ctrl+Shift+M". Leave blank to disable the toggle hotkey entirely.
         // Processing: parsed at apply time into a key + modifier mask that the editor key processor
@@ -472,7 +478,8 @@ namespace Err_Lens
             false,
             "Consolas",
             11d,
-            false);
+            false,
+            3);
 
         // Inputs: validated color, visibility, layout, and font settings from the options page.
         // Processing: stores values in immutable properties so editor rendering can read a stable snapshot.
@@ -495,7 +502,8 @@ namespace Err_Lens
             bool colorMessageText,
             string messageFontFamily,
             double messageFontSize,
-            bool showLineColorWhenMinimized)
+            bool showLineColorWhenMinimized,
+            int tooltipLineCount)
         {
             ErrorColor = errorColor;
             WarningColor = warningColor;
@@ -515,6 +523,7 @@ namespace Err_Lens
             MessageFontFamily = messageFontFamily;
             MessageFontSize = messageFontSize;
             ShowLineColorWhenMinimized = showLineColorWhenMinimized;
+            TooltipLineCount = tooltipLineCount;
         }
 
         public Color ErrorColor { get; }
@@ -553,6 +562,8 @@ namespace Err_Lens
 
         public bool ShowLineColorWhenMinimized { get; }
 
+        public int TooltipLineCount { get; }
+
         public static ErrLensColorPalette From(ErrLensOptionsPage page)
         {
             return new ErrLensColorPalette(
@@ -573,7 +584,8 @@ namespace Err_Lens
                 page.ColorMessageText,
                 NormalizeFontFamily(page.MessageFontFamily, Default.MessageFontFamily),
                 ParseFontSize(page.MessageFontSize, Default.MessageFontSize),
-                page.ShowLineColorWhenMinimized);
+                page.ShowLineColorWhenMinimized,
+                ParseTooltipLineCount(page.TooltipLineCount, Default.TooltipLineCount));
         }
 
         private static byte ParseAlpha(int value, byte fallback)
@@ -619,6 +631,16 @@ namespace Err_Lens
             }
 
             if (value < 6.0 || value > 72.0)
+            {
+                return fallback;
+            }
+
+            return value;
+        }
+
+        private static int ParseTooltipLineCount(int value, int fallback)
+        {
+            if (value < 1 || value > 50)
             {
                 return fallback;
             }

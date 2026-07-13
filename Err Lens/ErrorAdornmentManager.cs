@@ -627,9 +627,11 @@ namespace Err_Lens
                 {
                     DiagnosticEntry diagnostic = diagnostics[index];
                     string expansionKey = BuildExpansionKey(lineNumber, diagnostic);
-                    bool isExpandable = diagnostic.IsExpandable;
+                    bool isExpandable = diagnostic.IsMultiLine;
                     bool isExpanded = isExpandable && _viewState.IsMessageExpanded(expansionKey);
                     string badgeText = diagnostic.GetDisplayMessage(isExpanded);
+                    bool showFullMessageToolTip = !isExpanded &&
+                        (diagnostic.IsCollapsedMessageAbbreviated || IsCollapsedBadgeVisuallyAbbreviated(badgeText));
                     if (string.IsNullOrWhiteSpace(badgeText))
                     {
                         continue;
@@ -661,6 +663,7 @@ namespace Err_Lens
                         diagnostic.Severity,
                         isExpandable,
                         isExpanded,
+                        showFullMessageToolTip,
                         expansionKey,
                         detailUri,
                         rowHeight,
@@ -2035,6 +2038,7 @@ namespace Err_Lens
                     inlineRow.TriggerPosition,
                     inlineRow.IsExpanded,
                     inlineRow.IsExpandable,
+                    inlineRow.ShowFullMessageToolTip,
                     inlineTextBrush,
                     fillMessageBackground ? GetMessageBrush(inlineRow.Severity) : Brushes.Transparent,
                     inlineRow.ExpansionKey,
@@ -2072,6 +2076,7 @@ namespace Err_Lens
                     row.TriggerPosition,
                     row.IsExpanded,
                     row.IsExpandable,
+                    row.ShowFullMessageToolTip,
                     rowTextBrush,
                     fillMessageBackground ? GetMessageBrush(row.Severity) : Brushes.Transparent,
                     row.ExpansionKey,
@@ -2103,6 +2108,7 @@ namespace Err_Lens
             int triggerPosition,
             bool expanded,
             bool expandable,
+            bool showFullMessageToolTip,
             Brush textBrush,
             Brush backgroundBrush,
             string expansionKey,
@@ -2125,9 +2131,10 @@ namespace Err_Lens
             // Display mode, making the rendered text wider than measured and clipping trailing characters.
             TextOptions.SetTextFormattingMode(textBlock, TextFormattingMode.Display);
 
-            // Split off a leading diagnostic code (e.g. "CS0103:" / "VCR003:") into its own clickable run so
-            // that only the code opens the online docs; clicking the rest opens an in-editor detail popup.
-            Run codeRun = BuildBadgeInlines(textBlock, text, detailUri);
+            // Split off a leading diagnostic code (e.g. "CS0103:" / "VCR003:") so its text remains
+            // identifiable, but keep click behavior on the whole badge consistent: single-click does
+            // nothing, double-click opens Visual Studio's built-in error details.
+            BuildBadgeInlines(textBlock, text, detailUri);
 
             var layoutRoot = new DockPanel
             {
@@ -2164,32 +2171,52 @@ namespace Err_Lens
 
             if (enableInteraction)
             {
-                bool zh = ErrLensUiLanguage.IsChinese;
+                if (showFullMessageToolTip && !string.IsNullOrWhiteSpace(fullMessage))
+                {
+                    badge.ToolTip = CreateFullMessageToolTip(
+                        fullMessage,
+                        _palette.TooltipLineCount,
+                        _palette.MessageFontFamily,
+                        _palette.MessageFontSize);
+                    ToolTipService.SetInitialShowDelay(badge, 150);
+                    ToolTipService.SetShowDuration(badge, 60000);
+                    ToolTipService.SetBetweenShowDelay(badge, 0);
+                }
 
-                // Clicking anywhere on the badge except the code opens VS's built-in error details.
-                badge.ToolTip = zh ? "查看错误详情" : "Show diagnostic details";
                 badge.MouseLeftButtonDown += (sender, e) =>
                 {
                     e.Handled = true;
-                    ShowVsErrorDetails(triggerPosition, severity, string.IsNullOrWhiteSpace(fullMessage) ? text : fullMessage, badge);
+                    if (e.ClickCount >= 2)
+                    {
+                        ShowVsErrorDetails(triggerPosition, severity, string.IsNullOrWhiteSpace(fullMessage) ? text : fullMessage, badge);
+                    }
                 };
 
-                // Only the leading code opens the online documentation in the browser.
-                if (codeRun != null && detailUri != null)
-                {
-                    codeRun.Cursor = Cursors.Hand;
-                    codeRun.TextDecorations = TextDecorations.Underline;
-                    codeRun.ToolTip = zh ? "在浏览器中打开该错误代码的文档" : "Open this code's docs in the browser";
-                    codeRun.MouseLeftButtonDown += (sender, e) =>
-                    {
-                        // Handle here so the badge's popup handler does not also run for code clicks.
-                        e.Handled = true;
-                        OpenDiagnosticDetail(detailUri);
-                    };
-                }
             }
 
             return badge;
+        }
+
+        private static ToolTip CreateFullMessageToolTip(string message, int maxLineCount, FontFamily fontFamily, double fontSize)
+        {
+            int safeMaxLineCount = Math.Max(1, maxLineCount);
+            double safeFontSize = NormalizeMessageFontSize(fontSize);
+            double lineHeight = Math.Ceiling(safeFontSize * 1.35);
+            return new ToolTip
+            {
+                Content = new TextBlock
+                {
+                    Text = message ?? string.Empty,
+                    FontFamily = fontFamily ?? new FontFamily(DefaultMessageFontFamilyName),
+                    FontSize = safeFontSize,
+                    LineHeight = lineHeight,
+                    TextWrapping = TextWrapping.Wrap,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                    MaxHeight = lineHeight * safeMaxLineCount,
+                    ClipToBounds = true,
+                    MaxWidth = 800.0
+                }
+            };
         }
 
         // Inputs: the badge text block, its display text, and the optional online-docs target.
@@ -2508,6 +2535,29 @@ namespace Err_Lens
 
         private Size MeasureBadge(string text, bool expanded, bool expandable)
         {
+            double maxWidth = GetBadgeMaxWidth();
+            Size desiredSize = MeasureBadgeDesiredSize(text, expanded, expandable, maxWidth);
+
+            // Round up and pad the width so the rendered badge always has room for the full text; cap at
+            // the available width so genuinely long messages still ellipsize instead of overflowing.
+            double paddedWidth = Math.Min(maxWidth, Math.Ceiling(desiredSize.Width) + BadgeTextWidthSlack);
+            return new Size(paddedWidth, desiredSize.Height);
+        }
+
+        private bool IsCollapsedBadgeVisuallyAbbreviated(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+            {
+                return false;
+            }
+
+            double maxWidth = GetBadgeMaxWidth();
+            Size desiredSize = MeasureBadgeDesiredSize(text, false, false, double.PositiveInfinity);
+            return Math.Ceiling(desiredSize.Width) + BadgeTextWidthSlack > maxWidth;
+        }
+
+        private Size MeasureBadgeDesiredSize(string text, bool expanded, bool expandable, double maxWidth)
+        {
             Border badge = CreateBadgeElement(
                 text,
                 text,
@@ -2515,19 +2565,16 @@ namespace Err_Lens
                 -1,
                 expanded,
                 expandable,
+                false,
                 Brushes.White,
                 Brushes.Transparent,
                 string.Empty,
                 null,
                 false);
 
-            double maxWidth = GetBadgeMaxWidth();
+            badge.MaxWidth = maxWidth;
             badge.Measure(new Size(maxWidth, double.PositiveInfinity));
-
-            // Round up and pad the width so the rendered badge always has room for the full text; cap at
-            // the available width so genuinely long messages still ellipsize instead of overflowing.
-            double paddedWidth = Math.Min(maxWidth, Math.Ceiling(badge.DesiredSize.Width) + BadgeTextWidthSlack);
-            return new Size(paddedWidth, badge.DesiredSize.Height);
+            return badge.DesiredSize;
         }
 
         private Brush GetLineBrush(ErrorSeverity severity)
@@ -3083,7 +3130,8 @@ namespace Err_Lens
                 Brush warningTextBrush,
                 Brush hintTextBrush,
                 FontFamily messageFontFamily,
-                double messageFontSize)
+                double messageFontSize,
+                int tooltipLineCount)
             {
                 ErrorLineBrush = errorLineBrush;
                 WarningLineBrush = warningLineBrush;
@@ -3097,6 +3145,7 @@ namespace Err_Lens
                 HintTextBrush = hintTextBrush;
                 MessageFontFamily = messageFontFamily;
                 MessageFontSize = messageFontSize;
+                TooltipLineCount = tooltipLineCount;
             }
 
             public Brush ErrorLineBrush { get; }
@@ -3122,6 +3171,8 @@ namespace Err_Lens
             public FontFamily MessageFontFamily { get; }
 
             public double MessageFontSize { get; }
+
+            public int TooltipLineCount { get; }
 
             public static RenderPalette From(ErrLensColorPalette colors)
             {
@@ -3161,7 +3212,8 @@ namespace Err_Lens
                     CreateFrozenBrush(colors.WarningColor),
                     CreateFrozenBrush(colors.HintColor),
                     messageFontFamily,
-                    messageFontSize);
+                    messageFontSize,
+                    colors.TooltipLineCount);
             }
         }
 
@@ -3190,6 +3242,7 @@ namespace Err_Lens
                 ErrorSeverity severity,
                 bool isExpandable,
                 bool isExpanded,
+                bool showFullMessageToolTip,
                 string expansionKey,
                 Uri detailUri,
                 double rowHeight,
@@ -3201,6 +3254,7 @@ namespace Err_Lens
                 Severity = severity;
                 IsExpandable = isExpandable;
                 IsExpanded = isExpanded;
+                ShowFullMessageToolTip = showFullMessageToolTip;
                 ExpansionKey = expansionKey;
                 DetailUri = detailUri;
                 RowHeight = rowHeight;
@@ -3220,6 +3274,8 @@ namespace Err_Lens
             public bool IsExpandable { get; }
 
             public bool IsExpanded { get; }
+
+            public bool ShowFullMessageToolTip { get; }
 
             public string ExpansionKey { get; }
 
@@ -3589,7 +3645,9 @@ namespace Err_Lens
 
             public string Message { get; }
 
-            public bool IsExpandable => Message.IndexOf('\n') >= 0;
+            public bool IsMultiLine => Message.IndexOf('\n') >= 0;
+
+            public bool IsCollapsedMessageAbbreviated => IsCollapsedMessageAbbreviatedCore(Message);
 
             public string GetDisplayMessage(bool expanded)
             {
@@ -3629,6 +3687,24 @@ namespace Err_Lens
                 }
 
                 return singleLine;
+            }
+
+            private static bool IsCollapsedMessageAbbreviatedCore(string message)
+            {
+                if (string.IsNullOrWhiteSpace(message))
+                {
+                    return false;
+                }
+
+                string singleLine = message;
+                int newLineIndex = singleLine.IndexOf('\n');
+                if (newLineIndex >= 0)
+                {
+                    return true;
+                }
+
+                singleLine = singleLine.Trim();
+                return singleLine.Length > CollapsedMessageLength;
             }
         }
 
