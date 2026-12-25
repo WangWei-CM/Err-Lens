@@ -3634,16 +3634,64 @@ namespace Err_Lens
         private sealed class DiagnosticEntry
         {
             private const int CollapsedMessageLength = 120;
+            private static readonly char[] CodeSeparators = { ':', '：' };
 
             public DiagnosticEntry(ErrorSeverity severity, string message)
             {
                 Severity = severity;
-                Message = message ?? string.Empty;
+                Code = string.Empty;
+                Description = message;
+
+                int separator = message.IndexOfAny(CodeSeparators);
+                if (separator > 0)
+                {
+                    string prefix = message.Substring(0, separator).TrimEnd();
+                    if ((IsLikelyDiagnosticCodeOnly(prefix) && CountDigits(prefix) >= 2) || IsCppLintCode(prefix))
+                    {
+                        int start = separator + 1;
+                        // VS can supply a leading colon in the description as well as after the code.
+                        while (start < message.Length &&
+                            (message[start] == ':' || message[start] == '：' || char.IsWhiteSpace(message[start])))
+                        {
+                            start++;
+                        }
+
+                        if (start < message.Length)
+                        {
+                            Code = prefix;
+                            Description = message.Substring(start);
+                        }
+                    }
+                }
+
+                Message = Code.Length == 0 ? message : Code + ": " + Description;
             }
 
             public ErrorSeverity Severity { get; }
 
             public string Message { get; }
+
+            public string Code { get; }
+
+            public string Description { get; }
+
+            private static bool IsCppLintCode(string value)
+            {
+                if (value.Length <= 4 || !value.StartsWith("lnt-", StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+
+                for (int i = 4; i < value.Length; i++)
+                {
+                    if (!char.IsLetterOrDigit(value[i]) && value[i] != '-')
+                    {
+                        return false;
+                    }
+                }
+
+                return true;
+            }
 
             public bool IsMultiLine => Message.IndexOf('\n') >= 0;
 
@@ -3713,7 +3761,6 @@ namespace Err_Lens
             private const int MaxTrackedDiagnostics = 16;
 
             private readonly List<DiagnosticEntry> _diagnostics = new List<DiagnosticEntry>();
-            private readonly HashSet<string> _dedupe = new HashSet<string>(StringComparer.Ordinal);
 
             public ErrorSeverity HighestSeverity { get; private set; } = ErrorSeverity.Hint;
 
@@ -3742,9 +3789,23 @@ namespace Err_Lens
                     ? GetFallbackMessage(severity)
                     : message.Trim();
 
-                string dedupeKey = ((int)severity) + "\u001F" + normalizedMessage;
-                if (_dedupe.Contains(dedupeKey))
+                var diagnostic = new DiagnosticEntry(severity, normalizedMessage);
+                for (int i = 0; i < _diagnostics.Count; i++)
                 {
+                    DiagnosticEntry existing = _diagnostics[i];
+                    if (existing.Severity != severity ||
+                        !string.Equals(existing.Description, diagnostic.Description, StringComparison.Ordinal) ||
+                        (existing.Code.Length > 0 && diagnostic.Code.Length > 0 &&
+                            !string.Equals(existing.Code, diagnostic.Code, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        continue;
+                    }
+
+                    if (existing.Code.Length == 0 && diagnostic.Code.Length > 0)
+                    {
+                        _diagnostics[i] = diagnostic;
+                    }
+
                     return;
                 }
 
@@ -3753,8 +3814,7 @@ namespace Err_Lens
                     return;
                 }
 
-                _dedupe.Add(dedupeKey);
-                _diagnostics.Add(new DiagnosticEntry(severity, normalizedMessage));
+                _diagnostics.Add(diagnostic);
             }
 
             private static string GetFallbackMessage(ErrorSeverity severity)
